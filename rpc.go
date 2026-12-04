@@ -83,11 +83,21 @@ func (r *Regtest) endpointWith(hc *http.Client, path, user, pass string) rpcEndp
 // newHTTPClient returns a client with its own transport, so closing its idle
 // connections doesn't touch other instances. It ignores proxy settings (the
 // node is always local) and doesn't follow redirects, which bitcoind never
-// sends.
-func newHTTPClient() *http.Client {
+// sends. connCtx is the connection's lifetime: once it ends, the client dials
+// no new connections. MaxConnsPerHost stays under Core's default
+// -rpcworkqueue of 16, so concurrent callers queue here instead of getting
+// HTTP 503 from bitcoind.
+func newHTTPClient(connCtx context.Context) *http.Client {
+	d := &net.Dialer{Timeout: 5 * time.Second}
 	return &http.Client{
 		Transport: &http.Transport{
-			DialContext:         (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if connCtx.Err() != nil {
+					return nil, ErrNotConnected
+				}
+				return d.DialContext(ctx, network, addr)
+			},
+			MaxConnsPerHost:     8,
 			MaxIdleConnsPerHost: 8,
 			IdleConnTimeout:     30 * time.Second,
 		},
@@ -128,7 +138,10 @@ func (e rpcEndpoint) rawRPC(ctx context.Context, method string, args ...any) (js
 		return nil, fmt.Errorf("rawRPC %q: %w", method, ErrNotConnected)
 	}
 
-	reqCtx, cancel := e.requestContext(ctx)
+	reqCtx, cancel, err := e.requestContext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("rawRPC %q: %w", method, err)
+	}
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, e.url, bytes.NewReader(body))
 	if err != nil {
@@ -186,12 +199,19 @@ func (e rpcEndpoint) stopped() bool {
 }
 
 // requestContext derives the request's context from ctx: it ends with the
-// connection, and after defaultRPCTimeout if ctx has no deadline.
-func (e rpcEndpoint) requestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+// connection, and after defaultRPCTimeout if ctx has no deadline. It returns
+// ErrNotConnected if the connection has already ended.
+func (e rpcEndpoint) requestContext(ctx context.Context) (context.Context, context.CancelFunc, error) {
 	reqCtx, cancel := context.WithCancel(ctx)
 	stop := func() bool { return false }
 	if e.connCtx != nil {
 		stop = context.AfterFunc(e.connCtx, cancel)
+		// AfterFunc cancels in its own goroutine; don't let Do race it.
+		if e.connCtx.Err() != nil {
+			stop()
+			cancel()
+			return nil, nil, ErrNotConnected
+		}
 	}
 	cancelTimeout := context.CancelFunc(func() {})
 	if _, ok := ctx.Deadline(); !ok && defaultRPCTimeout > 0 {
@@ -201,7 +221,7 @@ func (e rpcEndpoint) requestContext(ctx context.Context) (context.Context, conte
 		cancelTimeout()
 		stop()
 		cancel()
-	}
+	}, nil
 }
 
 // decodeResponse returns the result in a JSON-RPC response body, or its

@@ -361,7 +361,7 @@ func Test_StartProbe_IdentifiesNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hc := newHTTPClient()
+	hc := newHTTPClient(context.Background())
 	defer hc.CloseIdleConnections()
 	if rt.rpcReady(ctx, hc, other) {
 		t.Error("a node must reject another Start's probe credential")

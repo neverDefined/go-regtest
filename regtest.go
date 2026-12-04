@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/rpcclient"
 )
 
@@ -357,7 +358,7 @@ func (r *Regtest) waitReady(ctx context.Context, p *process, probe startProbe) e
 		ctx, cancel = context.WithTimeout(ctx, startTimeout)
 		defer cancel()
 	}
-	hc := newHTTPClient()
+	hc := newHTTPClient(context.Background())
 	defer hc.CloseIdleConnections()
 	ticker := time.NewTicker(readyPollInterval)
 	defer ticker.Stop()
@@ -594,7 +595,7 @@ func (r *Regtest) IsRunningContext(ctx context.Context) (bool, error) {
 	// callers can probe a node this instance didn't start.
 	e, err := r.endpoint("/")
 	if err != nil {
-		hc := newHTTPClient()
+		hc := newHTTPClient(context.Background())
 		defer hc.CloseIdleConnections()
 		e = r.endpointWith(hc, "/", r.config.User, r.config.Pass)
 	}
@@ -617,6 +618,10 @@ func (r *Regtest) IsRunningContext(ctx context.Context) (bool, error) {
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return false, ctx.Err()
 	}
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) {
+		return false, fmt.Errorf("failed to check bitcoind status: %w", err)
+	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		// No response in time: not running.
 		return false, nil
@@ -632,12 +637,13 @@ func (r *Regtest) IsRunningContext(ctx context.Context) (bool, error) {
 // running.
 func isConnRefusedErr(err error) bool {
 	var statusErr *httpStatusError
-	if err == nil || errors.As(err, &statusErr) {
+	var rpcErr *btcjson.RPCError
+	if err == nil || errors.As(err, &statusErr) || errors.As(err, &rpcErr) {
 		return false
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "connection refused") ||
-		strings.Contains(msg, "connect: connection reset") ||
+		strings.Contains(msg, "connection reset") ||
 		strings.Contains(msg, "no such host") ||
 		strings.Contains(msg, "EOF")
 }
@@ -737,8 +743,8 @@ func (r *Regtest) connectClient() error {
 	}
 
 	r.client = client
-	r.httpClient = newHTTPClient()
 	r.connCtx, r.connCancel = context.WithCancel(context.Background())
+	r.httpClient = newHTTPClient(r.connCtx)
 	return nil
 }
 
