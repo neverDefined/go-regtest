@@ -9,7 +9,7 @@ One package at the repo root (`package regtest`), split by concern:
 - `regtest.go`: `Config`, `Regtest`, lifecycle (`Start`/`Stop`/`IsRunning`), binary and port resolution, data-dir safety, the readiness probe.
 - `process.go` (+ `process_linux.go`, `process_other.go`): the bitcoind child process (launch, output tail, terminate/kill).
 - `testing.go`: `StartT`, free-port reservation.
-- `rpc.go`: `Client`, `rawRPC`, `call[T]`, `callHash`, the `caller` interface, per-wallet clients, `runWithContext`.
+- `rpc.go`: `Client`, `rawRPC`, `call[T]`, `callHash`, the `caller` interface, and the `net/http` JSON-RPC transport (`rpcEndpoint`) shared by node and wallet endpoints.
 - `encode.go`: tx/block/header hex helpers.
 - `wallet.go`: wallet lifecycle and the `Wallet` handle.
 - `faucet.go`: `FundAddress`, funded from an in-memory key (no wallet), confirmed with `GenerateBlock`.
@@ -29,7 +29,7 @@ One package at the repo root (`package regtest`), split by concern:
 
 ## Invariants (discuss before changing)
 
-1. **Two locks.** `mu` guards the lifecycle (`proc`, `ownsDataDir`); `clientMu` guards the client pointers (`client`, `walletClients`). Lock order is `mu` then `clientMu`. RPC wrappers read clients through `lockedClient()` / `walletClient()` and don't hold `clientMu` during a request. `StartContext` holds `mu` while it polls readiness over RPC. `FundAddress` serializes on its own context-aware semaphore (`faucetSem`), outside both.
+1. **Two locks.** `mu` guards the lifecycle (`proc`, `ownsDataDir`); `clientMu` guards the client pointers (`client`, `httpClient`). Lock order is `mu` then `clientMu`. RPC wrappers read the transport through `endpoint()` and don't hold `clientMu` during a request. `StartContext` holds `mu` while it polls readiness over RPC. `FundAddress` serializes on its own context-aware semaphore (`faucetSem`), outside both.
 2. **`Config` is immutable from outside.** `New` and `Config()` copy it (`clone`).
 3. **No Docker and no shell scripts.** bitcoind is a child process managed from Go.
 4. **`IsRunning()` probes the RPC port directly**, whether or not this instance started the node.

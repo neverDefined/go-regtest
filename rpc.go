@@ -1,19 +1,24 @@
 package regtest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
+	"io"
+	"net"
+	"net/http"
+	"sync/atomic"
+	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/rpcclient"
 )
 
-// Client returns the btcd RPC client the wrappers use, for RPCs this package
-// doesn't wrap. It is nil before Start and after Stop. The client is shared,
+// Client returns a btcd RPC client for RPCs this package doesn't wrap. It is
+// nil before Start and after Stop. The client is shared,
 // so don't call its Shutdown method.
 func (r *Regtest) Client() *rpcclient.Client {
 	r.clientMu.RLock()
@@ -46,68 +51,124 @@ func (r *Regtest) HealthCheckContext(ctx context.Context) error {
 	return nil
 }
 
-// lockedClient returns the current RPC client under the read lock, or
-// ErrNotConnected before Start or after Stop. The client stays safe to use
-// after the lock is released because *rpcclient.Client is internally
-// synchronized; only the pointer slot needs the lock.
-func (r *Regtest) lockedClient() (*rpcclient.Client, error) {
-	r.clientMu.RLock()
-	defer r.clientMu.RUnlock()
-	if r.client == nil {
-		return nil, ErrNotConnected
-	}
-	return r.client, nil
-}
-
-// rawRPC sends method through the node's RPC client and returns the raw
-// result. Each arg is JSON-marshaled; json.RawMessage values pass through. It
-// returns ctx.Err() once ctx is done, even though btcd's RawRequest blocks.
+// rawRPC sends method to the node's RPC endpoint and returns the raw
+// result. Each arg is JSON-marshaled; json.RawMessage values pass through.
 func (r *Regtest) rawRPC(ctx context.Context, method string, args ...any) (json.RawMessage, error) {
-	client, err := r.lockedClient()
+	e, err := r.endpoint("/")
 	if err != nil {
 		return nil, err
 	}
-	return rawRequest(ctx, client, method, args...)
+	return e.rawRPC(ctx, method, args...)
 }
 
-// walletClient returns the cached client whose requests go to
-// /wallet/<name>, creating it on first use. bitcoind needs that path for
-// wallet RPCs once more than one wallet is loaded. Stop shuts these down
-// with the main client.
-func (r *Regtest) walletClient(name string) (*rpcclient.Client, error) {
+// endpoint returns the shared transport and Config credentials for path,
+// or ErrNotConnected before Start or after Stop. The *http.Client is safe
+// to use after clientMu is released; only the pointer slot needs the lock.
+func (r *Regtest) endpoint(path string) (rpcEndpoint, error) {
 	r.clientMu.RLock()
-	c, connected := r.walletClients[name], r.client != nil
+	hc, connCtx := r.httpClient, r.connCtx
 	r.clientMu.RUnlock()
-	if !connected {
-		return nil, ErrNotConnected
+	if hc == nil {
+		return rpcEndpoint{}, ErrNotConnected
 	}
-	if c != nil {
-		return c, nil
-	}
-
-	r.clientMu.Lock()
-	defer r.clientMu.Unlock()
-	if r.client == nil {
-		return nil, ErrNotConnected
-	}
-	if c := r.walletClients[name]; c != nil {
-		return c, nil
-	}
-	cfg := r.RPCConfig()
-	cfg.Host += "/wallet/" + url.PathEscape(name)
-	c, err := rpcclient.New(cfg, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create RPC client for wallet %q: %w", name, err)
-	}
-	if r.walletClients == nil {
-		r.walletClients = make(map[string]*rpcclient.Client)
-	}
-	r.walletClients[name] = c
-	return c, nil
+	e := r.endpointWith(hc, path, r.config.User, r.config.Pass)
+	e.connCtx = connCtx
+	return e, nil
 }
 
-// rawRequest marshals args and sends method through client, honoring ctx.
-func rawRequest(ctx context.Context, client *rpcclient.Client, method string, args ...any) (json.RawMessage, error) {
+func (r *Regtest) endpointWith(hc *http.Client, path, user, pass string) rpcEndpoint {
+	return rpcEndpoint{client: hc, url: "http://" + r.config.Host + path, user: user, pass: pass}
+}
+
+// newHTTPClient returns a client with its own transport, so closing its idle
+// connections doesn't touch other instances. It ignores proxy settings (the
+// node is always local) and doesn't follow redirects, which bitcoind never
+// sends. connCtx is the connection's lifetime: once it ends, the client dials
+// no new connections. MaxConnsPerHost stays under Core's default
+// -rpcworkqueue of 16, so concurrent callers queue here instead of getting
+// HTTP 503 from bitcoind.
+func newHTTPClient(connCtx context.Context) *http.Client {
+	d := &net.Dialer{Timeout: 5 * time.Second}
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if connCtx.Err() != nil {
+					return nil, ErrNotConnected
+				}
+				return d.DialContext(ctx, network, addr)
+			},
+			MaxConnsPerHost:     8,
+			MaxIdleConnsPerHost: 8,
+			IdleConnTimeout:     30 * time.Second,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+// defaultRPCTimeout bounds a request whose ctx has no deadline, as btcd's
+// client did. A variable so tests can shorten it.
+var defaultRPCTimeout = 60 * time.Second
+
+// rpcEndpoint is a JSON-RPC URL plus the client and credentials to call it
+// with. A non-nil connCtx is the connection's lifetime: once Stop cancels
+// it, requests fail with ErrNotConnected, so one that started before a Stop
+// can't reach a node started after it.
+type rpcEndpoint struct {
+	client     *http.Client
+	connCtx    context.Context
+	url        string
+	user, pass string
+}
+
+var rpcSeq atomic.Uint64
+
+// rawRPC sends a JSON-RPC 1.0 request and returns its result. An error
+// object in the response is returned as a wrapped *btcjson.RPCError,
+// whatever the HTTP status: bitcoind answers RPC errors with HTTP 500 or 404.
+func (e rpcEndpoint) rawRPC(ctx context.Context, method string, args ...any) (json.RawMessage, error) {
+	body, err := encodeRequest(method, args)
+	if err != nil {
+		return nil, err
+	}
+	// http.Client.Do may still dial with a done ctx; never send in that case.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("rawRPC %q: %w", method, err)
+	}
+	if e.stopped() {
+		return nil, fmt.Errorf("rawRPC %q: %w", method, ErrNotConnected)
+	}
+
+	reqCtx, cancel, err := e.requestContext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("rawRPC %q: %w", method, err)
+	}
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, e.url, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("rawRPC %q: %w", method, err)
+	}
+	req.SetBasicAuth(e.user, e.pass)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return nil, e.transportErr(ctx, reqCtx, method, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	data, err := io.ReadAll(resp.Body)
+	ok := resp.StatusCode >= 200 && resp.StatusCode <= 299
+	if err != nil {
+		if ok || ctx.Err() != nil || e.stopped() {
+			return nil, e.transportErr(ctx, reqCtx, method, err)
+		}
+		return nil, fmt.Errorf("rawRPC %q failed: %w", method, &httpStatusError{Status: resp.Status, ReadErr: err})
+	}
+	return decodeResponse(method, resp.Status, ok, data)
+}
+
+// encodeRequest marshals a JSON-RPC 1.0 request body. Each arg is
+// JSON-marshaled; json.RawMessage values pass through.
+func encodeRequest(method string, args []any) ([]byte, error) {
 	params := make([]json.RawMessage, len(args))
 	for i, a := range args {
 		if rm, ok := a.(json.RawMessage); ok {
@@ -120,15 +181,103 @@ func rawRequest(ctx context.Context, client *rpcclient.Client, method string, ar
 		}
 		params[i] = b
 	}
-
-	return runWithContext(ctx, func() (json.RawMessage, error) {
-		resp, err := client.RawRequest(method, params)
-		if err != nil {
-			return nil, fmt.Errorf("rawRPC %q failed: %w", method, err)
-		}
-		return resp, nil
-	})
+	body, err := json.Marshal(struct {
+		JSONRPC string            `json:"jsonrpc"`
+		ID      uint64            `json:"id"`
+		Method  string            `json:"method"`
+		Params  []json.RawMessage `json:"params"`
+	}{"1.0", rpcSeq.Add(1), method, params})
+	if err != nil {
+		return nil, fmt.Errorf("rawRPC %q: marshal request: %w", method, err)
+	}
+	return body, nil
 }
+
+// stopped reports whether Stop has ended the connection e belongs to.
+func (e rpcEndpoint) stopped() bool {
+	return e.connCtx != nil && e.connCtx.Err() != nil
+}
+
+// requestContext derives the request's context from ctx: it ends with the
+// connection, and after defaultRPCTimeout if ctx has no deadline. It returns
+// ErrNotConnected if the connection has already ended.
+func (e rpcEndpoint) requestContext(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	reqCtx, cancel := context.WithCancel(ctx)
+	stop := func() bool { return false }
+	if e.connCtx != nil {
+		stop = context.AfterFunc(e.connCtx, cancel)
+		// AfterFunc cancels in its own goroutine; don't let Do race it.
+		if e.connCtx.Err() != nil {
+			stop()
+			cancel()
+			return nil, nil, ErrNotConnected
+		}
+	}
+	cancelTimeout := context.CancelFunc(func() {})
+	if _, ok := ctx.Deadline(); !ok && defaultRPCTimeout > 0 {
+		reqCtx, cancelTimeout = context.WithTimeout(reqCtx, defaultRPCTimeout)
+	}
+	return reqCtx, func() {
+		cancelTimeout()
+		stop()
+		cancel()
+	}, nil
+}
+
+// decodeResponse returns the result in a JSON-RPC response body, or its
+// error object, or an *httpStatusError for a non-2xx response without one.
+func decodeResponse(method, status string, ok bool, data []byte) (json.RawMessage, error) {
+	var out struct {
+		Result json.RawMessage   `json:"result"`
+		Error  *btcjson.RPCError `json:"error"`
+	}
+	jsonErr := json.Unmarshal(data, &out)
+	if jsonErr == nil && out.Error != nil {
+		return nil, fmt.Errorf("rawRPC %q failed: %w", method, out.Error)
+	}
+	if !ok {
+		return nil, fmt.Errorf("rawRPC %q failed: %w", method, &httpStatusError{Status: status, Body: string(bytes.TrimSpace(data))})
+	}
+	if jsonErr != nil {
+		return nil, fmt.Errorf("rawRPC %q: decode response: %w", method, jsonErr)
+	}
+	return out.Result, nil
+}
+
+// transportErr wraps a failed request. If the caller's ctx is done it wraps
+// ctx's error, if Stop ended the connection ErrNotConnected, and if
+// defaultRPCTimeout expired context.DeadlineExceeded, so callers can match
+// each with errors.Is.
+func (e rpcEndpoint) transportErr(ctx, reqCtx context.Context, method string, err error) error {
+	switch {
+	case ctx.Err() != nil:
+		return fmt.Errorf("rawRPC %q: %w", method, ctx.Err())
+	case e.stopped():
+		return fmt.Errorf("rawRPC %q: %w", method, ErrNotConnected)
+	case reqCtx.Err() != nil:
+		return fmt.Errorf("rawRPC %q: %w", method, reqCtx.Err())
+	}
+	return fmt.Errorf("rawRPC %q failed: %w", method, err)
+}
+
+// httpStatusError is a non-2xx response without a JSON-RPC error object.
+type httpStatusError struct {
+	Status  string // as in http.Response.Status
+	Body    string
+	ReadErr error // set if the body couldn't be read
+}
+
+func (e *httpStatusError) Error() string {
+	if e.ReadErr != nil {
+		return fmt.Sprintf("HTTP %s (read body: %v)", e.Status, e.ReadErr)
+	}
+	if e.Body == "" {
+		return "HTTP " + e.Status
+	}
+	return "HTTP " + e.Status + ": " + e.Body
+}
+
+func (e *httpStatusError) Unwrap() error { return e.ReadErr }
 
 // caller sends a raw RPC: *Regtest to the node (and its default wallet),
 // *Wallet to one wallet's endpoint.
@@ -173,32 +322,4 @@ func asRPCError(err error) *btcjson.RPCError {
 		return rpcErr
 	}
 	return nil
-}
-
-// runWithContext runs fn in a goroutine and returns its result, or ctx.Err()
-// if ctx is done first. An already-done ctx returns ctx.Err() without calling
-// fn. After cancellation fn keeps running in the background and its result is
-// discarded: btcd's rpcclient calls block and don't take a context, so this is
-// the best the package can do.
-func runWithContext[T any](ctx context.Context, fn func() (T, error)) (T, error) {
-	if err := ctx.Err(); err != nil {
-		var zero T
-		return zero, err
-	}
-	type result struct {
-		val T
-		err error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		v, err := fn()
-		ch <- result{v, err}
-	}()
-	select {
-	case <-ctx.Done():
-		var zero T
-		return zero, ctx.Err()
-	case r := <-ch:
-		return r.val, r.err
-	}
 }

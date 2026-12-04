@@ -2,8 +2,10 @@ package regtest
 
 import (
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -191,40 +193,61 @@ func TestWallet_AcrossRestart(t *testing.T) {
 	}
 }
 
-// TestWallet_ConcurrentFirstUse checks concurrent first calls share one
-// cached client per wallet.
+// countingTransport counts the requests it passes to base.
+type countingTransport struct {
+	base http.RoundTripper
+	n    *atomic.Int32
+}
+
+func (c countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.n.Add(1)
+	return c.base.RoundTrip(req)
+}
+
+func (c countingTransport) CloseIdleConnections() {
+	if ci, ok := c.base.(interface{ CloseIdleConnections() }); ok {
+		ci.CloseIdleConnections()
+	}
+}
+
+// TestWallet_ConcurrentFirstUse checks concurrent first calls to a wallet
+// succeed and all go through the node's one shared transport.
 func TestWallet_ConcurrentFirstUse(t *testing.T) {
 	t.Parallel()
 	rt := StartT(t, nil)
+	if err := rt.EnsureWallet("w"); err != nil {
+		t.Fatal(err)
+	}
+	var sent atomic.Int32
+	rt.clientMu.Lock()
+	shared := rt.httpClient
+	shared.Transport = countingTransport{base: shared.Transport, n: &sent}
+	rt.clientMu.Unlock()
+
 	const n = 8
-	clients := make(chan any, n)
 	errs := make(chan error, n)
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c, err := rt.walletClient("w")
-			if err != nil {
+			if _, err := rt.Wallet("w").Info(); err != nil {
 				errs <- err
-				return
 			}
-			clients <- c
 		}()
 	}
 	wg.Wait()
-	close(clients)
 	close(errs)
 	for err := range errs {
-		t.Fatalf("walletClient: %v", err)
+		t.Errorf("Info: %v", err)
 	}
-	var first any
-	for c := range clients {
-		if first == nil {
-			first = c
-		} else if c != first {
-			t.Fatal("concurrent first use created more than one client for the same wallet")
-		}
+	if got := sent.Load(); got != n {
+		t.Errorf("shared transport sent %d requests, want %d", got, n)
+	}
+	rt.clientMu.RLock()
+	defer rt.clientMu.RUnlock()
+	if rt.httpClient != shared {
+		t.Error("wallet calls replaced the shared transport")
 	}
 }
 

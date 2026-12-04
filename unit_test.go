@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +23,6 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -30,7 +32,11 @@ import (
 // "result" and "error" members.
 func fakeRPC(t *testing.T, reply func(method, params string) (result, rpcErr string)) *Regtest {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	return fakeServer(t, func(w http.ResponseWriter, req *http.Request) {
+		if user, pass, _ := req.BasicAuth(); user != "user" || pass != "pass" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		var in struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
@@ -43,21 +49,26 @@ func fakeRPC(t *testing.T, reply func(method, params string) (result, rpcErr str
 		var params bytes.Buffer
 		_ = json.Compact(&params, in.Params)
 		result, rpcErr := reply(in.Method, params.String())
+		w.Header().Set("Content-Type", "application/json")
+		if rpcErr != "null" {
+			w.WriteHeader(http.StatusInternalServerError) // as bitcoind does
+		}
 		fmt.Fprintf(w, `{"result":%s,"error":%s,"id":%s}`, result, rpcErr, in.ID)
-	}))
+	})
+}
+
+// fakeServer returns a connected Regtest whose RPC endpoint is h, with
+// Config User "user" and Pass "pass".
+func fakeServer(t *testing.T, h http.HandlerFunc) *Regtest {
+	t.Helper()
+	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	client, err := rpcclient.New(&rpcclient.ConnConfig{
-		Host:         srv.Listener.Addr().String(),
-		User:         "user",
-		Pass:         "pass",
-		HTTPPostMode: true,
-		DisableTLS:   true,
-	}, nil)
-	if err != nil {
-		t.Fatalf("rpcclient.New: %v", err)
+	rt := &Regtest{config: &Config{Host: srv.Listener.Addr().String(), User: "user", Pass: "pass"}}
+	if err := rt.connectClient(); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(client.Shutdown)
-	return &Regtest{client: client}
+	t.Cleanup(rt.disconnectClient)
+	return rt
 }
 
 func TestConfig(t *testing.T) {
@@ -248,25 +259,317 @@ func TestConfig_BinaryPath_Invalid(t *testing.T) {
 	}
 }
 
-// TestRunWithContext_PreCancelled verifies that an already-done ctx returns
-// ctx.Err() without running fn. Without the pre-check, the select could still
-// return ctx.Err() while fn runs afterwards in its goroutine, so the test
-// waits a bounded interval for fn to signal.
-func TestRunWithContext_PreCancelled(t *testing.T) {
+// TestRPC_CancelInFlight checks cancelling ctx aborts the HTTP request the
+// server is handling, and a done ctx never reaches the server.
+func TestRPC_CancelInFlight(t *testing.T) {
+	var hits atomic.Int32
+	entered, aborted := make(chan struct{}), make(chan struct{})
+	rt := fakeServer(t, func(w http.ResponseWriter, req *http.Request) {
+		hits.Add(1)
+		// net/http notices a closed connection only once the body is read.
+		_, _ = io.Copy(io.Discard, req.Body)
+		close(entered)
+		select {
+		case <-req.Context().Done():
+			close(aborted)
+		case <-time.After(10 * time.Second):
+		}
+	})
+
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	ran := make(chan struct{}, 1)
-	_, err := runWithContext(ctx, func() (int, error) {
-		ran <- struct{}{}
-		return 1, nil
-	})
-	if !errors.Is(err, context.Canceled) {
-		t.Errorf("expected context.Canceled, got %v", err)
+	if _, err := rt.rawRPC(ctx, "getblockcount"); !errors.Is(err, context.Canceled) {
+		t.Errorf("pre-cancelled: expected context.Canceled, got %v", err)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("pre-cancelled ctx sent %d requests", n)
+	}
+
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-entered
+		cancel()
+	}()
+	start := time.Now()
+	if _, err := rt.rawRPC(ctx, "getblockcount"); !errors.Is(err, context.Canceled) {
+		t.Errorf("in flight: expected context.Canceled, got %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("rawRPC returned after %v", d)
 	}
 	select {
-	case <-ran:
-		t.Error("fn ran despite a pre-cancelled ctx")
-	case <-time.After(200 * time.Millisecond):
+	case <-aborted:
+	case <-time.After(5 * time.Second):
+		t.Error("server request was not cancelled")
+	}
+}
+
+// TestRPC_HTTPErrors pins how HTTP statuses and JSON-RPC error objects map
+// to errors.
+func TestRPC_HTTPErrors(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		body     string
+		wantCode btcjson.RPCErrorCode // 0: no *btcjson.RPCError expected
+		wantText string
+	}{
+		{"500 with RPC error", 500, `{"result":null,"error":{"code":-18,"message":"Path does not exist."},"id":1}`,
+			btcjson.ErrRPCWalletNotFound, "Path does not exist."},
+		{"404 method not found", 404, `{"result":null,"error":{"code":-32601,"message":"Method not found"},"id":1}`,
+			btcjson.ErrRPCMethodNotFound.Code, "Method not found"},
+		{"401 empty body", 401, ``, 0, "HTTP 401"},
+		{"403 text body", 403, `forbidden`, 0, "HTTP 403 Forbidden: forbidden"},
+		{"500 without RPC error", 500, `oops`, 0, "HTTP 500"},
+		{"200 bad JSON", 200, `{`, 0, "decode response"},
+		{"302 not followed", 302, ``, 0, "HTTP 302 Found"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rt := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Location", "/elsewhere")
+				w.WriteHeader(c.status)
+				_, _ = io.WriteString(w, c.body)
+			})
+			_, err := rt.GetBlockCount()
+			if err == nil || !strings.Contains(err.Error(), c.wantText) {
+				t.Fatalf("err = %v, want it to contain %q", err, c.wantText)
+			}
+			var rpcErr *btcjson.RPCError
+			switch {
+			case c.wantCode == 0 && errors.As(err, &rpcErr):
+				t.Errorf("unexpected *btcjson.RPCError %v", rpcErr)
+			case c.wantCode != 0 && (!errors.As(err, &rpcErr) || rpcErr.Code != c.wantCode):
+				t.Errorf("want *btcjson.RPCError code %d, got %v", c.wantCode, err)
+			}
+		})
+	}
+}
+
+// TestRPC_EndpointAfterDisconnect checks an endpoint taken before Stop
+// can't reach the server afterwards, even once a new connection exists, and
+// that Stop aborts a request in flight with ErrNotConnected.
+func TestRPC_EndpointAfterDisconnect(t *testing.T) {
+	var hits atomic.Int32
+	block := make(chan struct{})
+	entered, aborted := make(chan struct{}, 1), make(chan struct{}, 1)
+	rt := fakeServer(t, func(w http.ResponseWriter, req *http.Request) {
+		hits.Add(1)
+		_, _ = io.Copy(io.Discard, req.Body)
+		select {
+		case <-block:
+			entered <- struct{}{}
+			select {
+			case <-req.Context().Done():
+				aborted <- struct{}{}
+			case <-time.After(10 * time.Second):
+			}
+		default:
+			_, _ = io.WriteString(w, `{"result":1,"error":null,"id":1}`)
+		}
+	})
+
+	old, err := rt.endpoint("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.disconnectClient()
+	if err := rt.connectClient(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.rawRPC(context.Background(), "getblockcount"); !errors.Is(err, ErrNotConnected) {
+		t.Errorf("stale endpoint: expected ErrNotConnected, got %v", err)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Errorf("stale endpoint sent %d requests", n)
+	}
+	if _, err := rt.GetBlockCount(); err != nil {
+		t.Errorf("new connection: %v", err)
+	}
+
+	close(block)
+	errc := make(chan error, 1)
+	go func() {
+		_, err := rt.GetBlockCount()
+		errc <- err
+	}()
+	<-entered
+	rt.disconnectClient()
+	select {
+	case err := <-errc:
+		if !errors.Is(err, ErrNotConnected) {
+			t.Errorf("in flight: expected ErrNotConnected, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("disconnect didn't abort the request in flight")
+	}
+	select {
+	case <-aborted:
+	case <-time.After(5 * time.Second):
+		t.Error("server request was not cancelled")
+	}
+}
+
+// TestRPC_DefaultTimeout checks a call without a deadline gives up on a
+// stalled response after defaultRPCTimeout. It changes a package variable,
+// so it must not run in parallel.
+func TestRPC_DefaultTimeout(t *testing.T) {
+	saved := defaultRPCTimeout
+	defaultRPCTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { defaultRPCTimeout = saved })
+
+	rt := fakeServer(t, func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		w.Header().Set("Content-Length", "100")
+		_, _ = io.WriteString(w, `{"result":`)
+		w.(http.Flusher).Flush()
+		select {
+		case <-req.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	})
+	start := time.Now()
+	if _, err := rt.GetBlockCount(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("GetBlockCount returned after %v", d)
+	}
+}
+
+// TestRPC_MalformedBlockCount checks readiness and IsRunning need an
+// integer getblockcount result, not just any successful response.
+func TestRPC_MalformedBlockCount(t *testing.T) {
+	probe, err := newStartProbe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, result := range []string{`7`, `{}`, `"ready"`, `null`, `1.5`} {
+		t.Run(result, func(t *testing.T) {
+			rt := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprintf(w, `{"result":%s,"error":null,"id":1}`, result)
+			})
+			want := result == `7`
+			hc := newHTTPClient(context.Background())
+			defer hc.CloseIdleConnections()
+			if got := rt.rpcReady(context.Background(), hc, probe); got != want {
+				t.Errorf("rpcReady = %v, want %v", got, want)
+			}
+			running, err := rt.IsRunning()
+			if running != want || (err == nil) != want {
+				t.Errorf("IsRunning = %v, %v; want running %v", running, err, want)
+			}
+		})
+	}
+}
+
+// hijack writes raw to the client connection and closes it.
+func hijack(w http.ResponseWriter, raw string) {
+	conn, buf, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		return
+	}
+	_, _ = buf.WriteString(raw)
+	_ = buf.Flush()
+	_ = conn.Close()
+}
+
+// TestRPC_TruncatedErrorBody checks a non-2xx response whose body is cut
+// short still reports the HTTP status, and IsRunning returns it as an error
+// rather than "not running".
+func TestRPC_TruncatedErrorBody(t *testing.T) {
+	rt := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		hijack(w, "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\npartial")
+	})
+	_, err := rt.GetBlockCount()
+	var statusErr *httpStatusError
+	if !errors.As(err, &statusErr) || !strings.Contains(err.Error(), "HTTP 403 Forbidden (read body:") {
+		t.Errorf("GetBlockCount: expected HTTP 403 error, got %v", err)
+	}
+	running, err := rt.IsRunning()
+	if running || err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Errorf("IsRunning = %v, %v; want false and an HTTP 403 error", running, err)
+	}
+}
+
+// TestIsRunning_RetriesDroppedConnection checks IsRunning retries once when
+// the connection drops before a response.
+func TestIsRunning_RetriesDroppedConnection(t *testing.T) {
+	var hits atomic.Int32
+	rt := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) == 1 {
+			hijack(w, "")
+			return
+		}
+		_, _ = io.WriteString(w, `{"result":1,"error":null,"id":1}`)
+	})
+	if running, err := rt.IsRunning(); !running || err != nil {
+		t.Errorf("IsRunning = %v, %v; want true, nil", running, err)
+	}
+	if n := hits.Load(); n != 2 {
+		t.Errorf("server saw %d requests, want 2", n)
+	}
+}
+
+// TestRPC_AuthFailure checks a rejected credential surfaces as an HTTP 401
+// error from RPCs and from IsRunning.
+func TestRPC_AuthFailure(t *testing.T) {
+	rt := fakeRPC(t, func(string, string) (string, string) { return `1`, `null` })
+	rt.config.Pass = "wrong"
+	if _, err := rt.GetBlockCount(); err == nil || !strings.Contains(err.Error(), "HTTP 401") {
+		t.Errorf("GetBlockCount: expected HTTP 401 error, got %v", err)
+	}
+	if running, err := rt.IsRunning(); running || err == nil || !strings.Contains(err.Error(), "401") {
+		t.Errorf("IsRunning = %v, %v; want false and a 401 error", running, err)
+	}
+}
+
+// TestRPC_WalletPath checks wallet RPCs go to /wallet/<escaped name> and
+// node RPCs to /.
+func TestRPC_WalletPath(t *testing.T) {
+	var mu sync.Mutex
+	var path string
+	rt := fakeServer(t, func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		path = req.URL.EscapedPath()
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{"result":{"walletname":"x"},"error":null,"id":1}`)
+	})
+	cases := []struct {
+		c    caller
+		want string
+	}{
+		{rt, "/"},
+		{rt.Wallet("w"), "/wallet/w"},
+		{rt.Wallet("a b/c"), "/wallet/a%20b%2Fc"},
+		{rt.Wallet("50%"), "/wallet/50%25"},
+	}
+	for _, c := range cases {
+		if _, err := c.c.rawRPC(context.Background(), "getwalletinfo"); err != nil {
+			t.Fatalf("rawRPC: %v", err)
+		}
+		mu.Lock()
+		if path != c.want {
+			t.Errorf("path = %q, want %q", path, c.want)
+		}
+		mu.Unlock()
+	}
+}
+
+// TestRPC_NotConnectedAfterDisconnect checks the transport is cleared with
+// the btcd client.
+func TestRPC_NotConnectedAfterDisconnect(t *testing.T) {
+	rt := fakeRPC(t, func(string, string) (string, string) { return `1`, `null` })
+	if rt.Client() == nil {
+		t.Fatal("Client() is nil while connected")
+	}
+	rt.disconnectClient()
+	if rt.Client() != nil {
+		t.Error("Client() is not nil after disconnect")
+	}
+	if _, err := rt.Wallet("w").Info(); !errors.Is(err, ErrNotConnected) {
+		t.Errorf("wallet RPC: expected ErrNotConnected, got %v", err)
 	}
 }
 
@@ -521,6 +824,138 @@ func TestEnsureWallet_FakeRPC(t *testing.T) {
 				t.Errorf("called %v, want %v", methods, c.want)
 			}
 		})
+	}
+}
+
+// TestRPC_MaxConnsPerHost checks concurrent RPCs on one node never have more
+// than 8 requests in flight, and none are dropped.
+func TestRPC_MaxConnsPerHost(t *testing.T) {
+	var inFlight, peak atomic.Int32
+	rt := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+		_, _ = io.WriteString(w, `{"result":1,"error":null,"id":1}`)
+	})
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for range 32 {
+		wg.Go(func() {
+			if _, err := rt.GetBlockCount(); err != nil {
+				errs <- err
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("GetBlockCount: %v", err)
+	}
+	if p := peak.Load(); p > 8 {
+		t.Errorf("peak in-flight requests = %d, want at most 8", p)
+	}
+}
+
+// TestRPC_NoDialAfterStop checks a stopped connection neither sends a
+// request nor dials a new socket.
+func TestRPC_NoDialAfterStop(t *testing.T) {
+	var hits atomic.Int32
+	rt := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, `{"result":1,"error":null,"id":1}`)
+	})
+	e, err := rt.endpoint("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.disconnectClient()
+	if _, err := e.rawRPC(context.Background(), "getblockcount"); !errors.Is(err, ErrNotConnected) {
+		t.Errorf("rawRPC after stop: got %v, want ErrNotConnected", err)
+	}
+	if _, _, err := e.requestContext(context.Background()); !errors.Is(err, ErrNotConnected) {
+		t.Errorf("requestContext after stop: got %v, want ErrNotConnected", err)
+	}
+	req, _ := http.NewRequest(http.MethodPost, e.url, nil)
+	if _, err := e.client.Do(req); !errors.Is(err, ErrNotConnected) {
+		t.Errorf("Do after stop: got %v, want ErrNotConnected from dial", err)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Errorf("server saw %d requests after stop, want 0", n)
+	}
+}
+
+// TestIsRunning_RetriesConnectionReset checks IsRunning retries once when
+// the server resets the connection before sending a response.
+func TestIsRunning_RetriesConnectionReset(t *testing.T) {
+	var hits atomic.Int32
+	rt := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) == 1 {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				return
+			}
+			_ = conn.(*net.TCPConn).SetLinger(0) // close with RST
+			_ = conn.Close()
+			return
+		}
+		_, _ = io.WriteString(w, `{"result":1,"error":null,"id":1}`)
+	})
+	if running, err := rt.IsRunning(); !running || err != nil {
+		t.Errorf("IsRunning = %v, %v; want true, nil", running, err)
+	}
+	if n := hits.Load(); n != 2 {
+		t.Errorf("server saw %d requests, want 2", n)
+	}
+}
+
+// TestIsRunning_RPCErrorWithEOF checks an RPC error whose message contains
+// "EOF" is returned, not retried or taken for a dropped connection.
+func TestIsRunning_RPCErrorWithEOF(t *testing.T) {
+	var hits atomic.Int32
+	rt := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"result":null,"error":{"code":-1,"message":"unexpected EOF"},"id":1}`)
+	})
+	running, err := rt.IsRunning()
+	var rpcErr *btcjson.RPCError
+	if running || !errors.As(err, &rpcErr) {
+		t.Errorf("IsRunning = %v, %v; want false and an RPC error", running, err)
+	}
+	if n := hits.Load(); n != 1 {
+		t.Errorf("server saw %d requests, want 1", n)
+	}
+}
+
+// TestIsRunning_StatusBodyTimeout checks a 403 whose body read hits
+// defaultRPCTimeout is returned as the HTTP error, not as "not running". It
+// changes a package variable, so it doesn't run in parallel.
+func TestIsRunning_StatusBodyTimeout(t *testing.T) {
+	saved := defaultRPCTimeout
+	defaultRPCTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { defaultRPCTimeout = saved })
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
+	rt := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = buf.WriteString("HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\npartial")
+		_ = buf.Flush()
+		<-done
+	})
+	running, err := rt.IsRunningContext(context.Background())
+	var statusErr *httpStatusError
+	if running || !errors.As(err, &statusErr) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("IsRunningContext = %v, %v; want false and an HTTP 403 error wrapping DeadlineExceeded", running, err)
 	}
 }
 
