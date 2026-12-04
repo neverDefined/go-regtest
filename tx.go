@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
@@ -188,7 +189,9 @@ func (r *Regtest) CreateRawTransactionContext(ctx context.Context, inputs []btcj
 	}
 	outputs := make(map[string]float64, len(amounts))
 	for addr, amt := range amounts {
-		if addr == nil {
+		// Also catch a typed nil such as (*btcutil.AddressPubKeyHash)(nil),
+		// whose String method panics.
+		if addr == nil || reflect.ValueOf(addr).Kind() == reflect.Pointer && reflect.ValueOf(addr).IsNil() {
 			return nil, fmt.Errorf("address must not be nil")
 		}
 		outputs[addr.String()] = amt.ToBTC()

@@ -651,7 +651,7 @@ func parseRPCPort(hostport string) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("Config.Host %q: %w", hostport, err)
 	}
-	if host != "127.0.0.1" && !strings.EqualFold(host, "localhost") {
+	if host != "127.0.0.1" && !isASCIILocalhost(host) {
 		return 0, fmt.Errorf("Config.Host %q: host must be 127.0.0.1 or localhost; bitcoind binds 127.0.0.1 only", hostport)
 	}
 	port, err := strconv.Atoi(portStr)
@@ -659,6 +659,17 @@ func parseRPCPort(hostport string) (int, error) {
 		return 0, fmt.Errorf("Config.Host %q: port must be a number from 1 to 65534", hostport)
 	}
 	return port, nil
+}
+
+// isASCIILocalhost reports whether host is "localhost" in any ASCII case.
+// strings.EqualFold alone would also accept Unicode folds such as U+017F.
+func isASCIILocalhost(host string) bool {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return false
+		}
+	}
+	return strings.EqualFold(host, "localhost")
 }
 
 // checkDataDir returns the absolute form of dir, or an error if deleting it

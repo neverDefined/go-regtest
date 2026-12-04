@@ -164,16 +164,17 @@ func TestParseRPCPort(t *testing.T) {
 		{"127.0.0.1:18443", 18443, false},
 		{"localhost:8332", 8332, false},
 		{"LOCALHOST:8332", 8332, false},
-		{"[::1]:20000", 0, true},       // bitcoind binds 127.0.0.1 only
-		{"0.0.0.0:20000", 0, true},     // wildcard
-		{"192.168.1.1:20000", 0, true}, // remote IP
-		{"example.com:20000", 0, true}, // other hostname
-		{":20000", 0, true},            // empty host
-		{"127.0.0.1", 0, true},         // no port
-		{"", 0, true},                  // empty
-		{"127.0.0.1:", 0, true},        // empty port
-		{"127.0.0.1:abc", 0, true},     // non-numeric
-		{"127.0.0.1:65535", 0, true},   // no room for the P2P port
+		{"localho\u017ft:18443", 0, true}, // Unicode fold of "localhost"
+		{"[::1]:20000", 0, true},          // bitcoind binds 127.0.0.1 only
+		{"0.0.0.0:20000", 0, true},        // wildcard
+		{"192.168.1.1:20000", 0, true},    // remote IP
+		{"example.com:20000", 0, true},    // other hostname
+		{":20000", 0, true},               // empty host
+		{"127.0.0.1", 0, true},            // no port
+		{"", 0, true},                     // empty
+		{"127.0.0.1:", 0, true},           // empty port
+		{"127.0.0.1:abc", 0, true},        // non-numeric
+		{"127.0.0.1:65535", 0, true},      // no room for the P2P port
 		{"127.0.0.1:0", 0, true},
 	}
 	for _, tc := range cases {
@@ -322,6 +323,21 @@ func TestHexHelpers(t *testing.T) {
 	}
 	if _, err := blockHex(nil); err == nil {
 		t.Error("blockHex accepted a nil block")
+	}
+	nilIn := wire.NewMsgTx(2)
+	nilIn.TxIn = []*wire.TxIn{nil}
+	nilOut := wire.NewMsgTx(2)
+	nilOut.TxOut = []*wire.TxOut{nil}
+	for name, tx := range map[string]*wire.MsgTx{"nil input": nilIn, "nil output": nilOut} {
+		if _, err := txHex(tx); err == nil {
+			t.Errorf("txHex accepted a tx with a %s", name)
+		}
+		if _, err := blockHex(&wire.MsgBlock{Transactions: []*wire.MsgTx{tx}}); err == nil {
+			t.Errorf("blockHex accepted a block tx with a %s", name)
+		}
+	}
+	if _, err := blockHex(&wire.MsgBlock{Transactions: []*wire.MsgTx{nil}}); err == nil {
+		t.Error("blockHex accepted a nil block tx")
 	}
 	if _, err := decodeTxHex("zz"); err == nil {
 		t.Error("decodeTxHex accepted invalid hex")
@@ -529,6 +545,11 @@ func TestNilArgs_Unstarted(t *testing.T) {
 			_, err := rt.CreateRawTransaction(nil, map[btcutil.Address]btcutil.Amount{nil: 1000}, nil)
 			return err
 		}},
+		{"CreateRawTransaction typed nil", func() error {
+			var addr *btcutil.AddressPubKeyHash
+			_, err := rt.CreateRawTransaction(nil, map[btcutil.Address]btcutil.Amount{addr: 1000}, nil)
+			return err
+		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -581,5 +602,34 @@ func TestWarpTime_RoundsUp_FakeRPC(t *testing.T) {
 				t.Errorf("setmocktime params = %s, want %s", mock, want)
 			}
 		})
+	}
+}
+
+// TestWarpTime_CapFakeRPC checks that a target at the uint32 block-time cap
+// fails before setmocktime: the blocks after the MTP reaches target would need
+// target+1, which overflows.
+func TestWarpTime_CapFakeRPC(t *testing.T) {
+	miner, err := btcutil.NewAddressWitnessPubKeyHash(make([]byte, 20), &chaincfg.RegressionNetParams)
+	if err != nil {
+		t.Fatalf("NewAddressWitnessPubKeyHash: %v", err)
+	}
+	var mu sync.Mutex
+	var methods []string
+	rt := fakeRPC(t, func(method, _ string) (string, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		methods = append(methods, method)
+		if method == "getblockchaininfo" {
+			return fmt.Sprintf(`{"mediantime":%d}`, maxBlockTime-1), `null`
+		}
+		return `null`, `null`
+	})
+	if _, err := rt.WarpTime(time.Second, miner.EncodeAddress()); err == nil {
+		t.Fatal("WarpTime accepted target == maxBlockTime")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(methods, []string{"getblockchaininfo"}) {
+		t.Errorf("called %v, want only getblockchaininfo", methods)
 	}
 }

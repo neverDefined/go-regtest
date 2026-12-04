@@ -74,8 +74,9 @@ func (r *Regtest) MineWithTimestampContext(ctx context.Context, blocks, unix int
 
 // WarpTime moves the chain's Median Time Past (MTP) forward by at least
 // duration and returns the new MTP in Unix seconds. duration must be
-// positive. It sets the mock time to the tip's MTP plus duration, which must
-// not exceed 4294967295 (2106), and mines 12 blocks to miner. Bitcoin Core
+// positive and is rounded up to whole seconds. It sets the mock time to the
+// tip's MTP plus duration, which must not exceed 4294967294 (2106), and
+// mines 12 blocks to miner. Bitcoin Core
 // stamps a block later than the mock time when it must be above the previous
 // MTP, so the new MTP can be past the mock time. The mock time stays set
 // afterwards.
@@ -106,8 +107,11 @@ func (r *Regtest) WarpTimeContext(ctx context.Context, duration time.Duration, m
 		secs++
 	}
 	target := info.MedianTime + secs
-	if target > maxBlockTime {
-		return 0, fmt.Errorf("WarpTime: target %d exceeds uint32 block-timestamp cap %d (~year 2106); pick a smaller duration",
+	// Once six blocks at target lift the MTP to target, the rest must be
+	// stamped target+1, so target itself must stay below the uint32 cap or
+	// mining fails halfway through.
+	if target >= maxBlockTime {
+		return 0, fmt.Errorf("WarpTime: target %d must be below uint32 block-timestamp cap %d (~year 2106); pick a smaller duration",
 			target, maxBlockTime)
 	}
 
