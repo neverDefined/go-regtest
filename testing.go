@@ -13,9 +13,9 @@ import (
 )
 
 // StartT starts a regtest node for the duration of a test and returns it.
-// The node is stopped and its data directory removed when the test and its
-// subtests finish. Nodes started by StartT are independent, so tests that
-// use it can call t.Parallel.
+// Startup is bounded by tb.Context(). The node is stopped and its data
+// directory removed when the test and its subtests finish. Nodes started by
+// StartT are independent, so tests that use it can call t.Parallel.
 //
 // cfg may be nil. If cfg.Host is empty, StartT picks two free consecutive
 // local ports (RPC and P2P). If cfg.DataDir is empty, it uses a directory

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -111,11 +112,15 @@ type fakeTB struct {
 	testing.TB
 	ctx            context.Context
 	skipped, fatal bool
+	fatalMsg       string
 }
 
-func (f *fakeTB) Helper()               {}
-func (f *fakeTB) Skipf(string, ...any)  { f.skipped = true }
-func (f *fakeTB) Fatalf(string, ...any) { f.fatal = true }
+func (f *fakeTB) Helper()              {}
+func (f *fakeTB) Skipf(string, ...any) { f.skipped = true }
+func (f *fakeTB) Fatalf(format string, args ...any) {
+	f.fatal = true
+	f.fatalMsg = fmt.Sprintf(format, args...)
+}
 func (f *fakeTB) Context() context.Context {
 	if f.ctx != nil {
 		return f.ctx
@@ -165,6 +170,9 @@ func Test_StartT_CancelledContext(t *testing.T) {
 	cfg := &Config{BinaryPath: os.Args[0]}
 	if rt := StartT(ftb, cfg); rt != nil || !ftb.fatal || ftb.skipped {
 		t.Errorf("cancelled ctx: want fatal, got rt=%v skipped=%v fatal=%v", rt, ftb.skipped, ftb.fatal)
+	}
+	if !strings.Contains(ftb.fatalMsg, context.Canceled.Error()) {
+		t.Errorf("fatal message = %q, want it to contain %q", ftb.fatalMsg, context.Canceled.Error())
 	}
 }
 
