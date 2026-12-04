@@ -3,8 +3,10 @@ package regtest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -108,12 +110,23 @@ func Test_StartT_UsesConfig(t *testing.T) {
 // fakeTB records Skipf/Fatalf instead of ending the test.
 type fakeTB struct {
 	testing.TB
+	ctx            context.Context
 	skipped, fatal bool
+	fatalMsg       string
 }
 
-func (f *fakeTB) Helper()               {}
-func (f *fakeTB) Skipf(string, ...any)  { f.skipped = true }
-func (f *fakeTB) Fatalf(string, ...any) { f.fatal = true }
+func (f *fakeTB) Helper()              {}
+func (f *fakeTB) Skipf(string, ...any) { f.skipped = true }
+func (f *fakeTB) Fatalf(format string, args ...any) {
+	f.fatal = true
+	f.fatalMsg = fmt.Sprintf(format, args...)
+}
+func (f *fakeTB) Context() context.Context {
+	if f.ctx != nil {
+		return f.ctx
+	}
+	return f.TB.Context()
+}
 
 // Test_StartT_MissingBinary checks StartT skips without bitcoind, but fails
 // when the CI environment variable is set.
@@ -144,5 +157,81 @@ func Test_ReservePorts(t *testing.T) {
 	}
 	if d := a - b; d > -2 && d < 2 {
 		t.Errorf("ranges overlap: %d and %d", a, b)
+	}
+}
+
+// Test_StartT_CancelledContext checks StartT passes tb.Context() to
+// StartContext so a cancelled test aborts startup promptly.
+func Test_StartT_CancelledContext(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ftb := &fakeTB{TB: t, ctx: ctx}
+	cfg := &Config{BinaryPath: os.Args[0]}
+	if rt := StartT(ftb, cfg); rt != nil || !ftb.fatal || ftb.skipped {
+		t.Errorf("cancelled ctx: want fatal, got rt=%v skipped=%v fatal=%v", rt, ftb.skipped, ftb.fatal)
+	}
+	if !strings.Contains(ftb.fatalMsg, context.Canceled.Error()) {
+		t.Errorf("fatal message = %q, want it to contain %q", ftb.fatalMsg, context.Canceled.Error())
+	}
+}
+
+func Test_IsPortConflict(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		err  error
+		want bool
+	}{
+		{errors.New("RPC port 18443 is already in use"), true},
+		{errors.New("Error: Unable to bind to 127.0.0.1:18444"), true},
+		{errors.New("bitcoind exited during startup: exit status 1"), false},
+		{errors.New(""), false},
+	}
+	for _, tc := range cases {
+		if got := isPortConflict(tc.err); got != tc.want {
+			t.Errorf("isPortConflict(%q) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+}
+
+func Test_RecentOutput(t *testing.T) {
+	t.Parallel()
+	rt := unstarted(t)
+	if got := rt.recentOutput(10); got != "" {
+		t.Errorf("stopped node: recentOutput = %q, want empty", got)
+	}
+
+	buf := newTailBuffer(1024)
+	_, _ = buf.Write([]byte("line1\nline2\nline3\nline4\n"))
+	rt.proc = &process{output: buf}
+	if got := rt.recentOutput(2); got != "line3\nline4" {
+		t.Errorf("recentOutput(2) = %q, want %q", got, "line3\nline4")
+	}
+	if got := rt.recentOutput(10); got != "line1\nline2\nline3\nline4" {
+		t.Errorf("recentOutput(10) = %q, want %q", got, "line1\nline2\nline3\nline4")
+	}
+}
+
+func Test_OverlapsHandedOut(t *testing.T) {
+	t.Parallel()
+	// Synthetic port outside the valid TCP range so it cannot collide with
+	// concurrent reservePorts calls.
+	const synthetic = 90000
+	handedOutMu.Lock()
+	handedOut[synthetic] = true
+	defer func() {
+		delete(handedOut, synthetic)
+		handedOutMu.Unlock()
+	}()
+
+	for _, p := range []int{synthetic - 1, synthetic, synthetic + 1} {
+		if !overlapsHandedOut(p) {
+			t.Errorf("overlapsHandedOut(%d) = false, want true", p)
+		}
+	}
+	for _, p := range []int{synthetic - 2, synthetic + 2} {
+		if overlapsHandedOut(p) {
+			t.Errorf("overlapsHandedOut(%d) = true, want false", p)
+		}
 	}
 }

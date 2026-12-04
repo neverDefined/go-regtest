@@ -41,10 +41,6 @@ const (
 	readyPollInterval = 50 * time.Millisecond
 )
 
-// testHookBeforeStartLock, if set by a test, runs in StartContext after the
-// entry ctx check and before taking the lifecycle lock.
-var testHookBeforeStartLock func()
-
 // Config configures a Regtest. New fills empty Host, User, Pass and DataDir
 // fields from DefaultConfig.
 type Config struct {
@@ -134,6 +130,10 @@ type Regtest struct {
 	variantMu     sync.Mutex
 	variantCached bool
 	variant       Variant
+
+	// hookBeforeStartLock, if set by a test, runs in StartContext after the
+	// entry ctx check and before taking the lifecycle lock.
+	hookBeforeStartLock func()
 }
 
 // New creates a Regtest. A nil config uses DefaultConfig. New validates the
@@ -229,8 +229,8 @@ func (r *Regtest) StartContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("start cancelled: %w", err)
 	}
-	if testHookBeforeStartLock != nil {
-		testHookBeforeStartLock()
+	if r.hookBeforeStartLock != nil {
+		r.hookBeforeStartLock()
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

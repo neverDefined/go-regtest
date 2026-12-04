@@ -135,7 +135,14 @@ func TestWallet_EscapedName(t *testing.T) {
 
 func TestWalletValidation(t *testing.T) {
 	rt := unstarted(t)
-	if _, err := rt.Wallet("w").Balance(); !errors.Is(err, ErrNotConnected) {
+	w := rt.Wallet("w")
+	if got := w.Name(); got != "w" {
+		t.Errorf("Name() = %q, want %q", got, "w")
+	}
+	if got := rt.Wallet("my wallet #1").Name(); got != "my wallet #1" {
+		t.Errorf("Name() = %q, want %q", got, "my wallet #1")
+	}
+	if _, err := w.Balance(); !errors.Is(err, ErrNotConnected) {
 		t.Errorf("want ErrNotConnected, got %v", err)
 	}
 }

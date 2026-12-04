@@ -13,9 +13,9 @@ import (
 )
 
 // StartT starts a regtest node for the duration of a test and returns it.
-// The node is stopped and its data directory removed when the test and its
-// subtests finish. Nodes started by StartT are independent, so tests that
-// use it can call t.Parallel.
+// Startup is bounded by tb.Context(). The node is stopped and its data
+// directory removed when the test and its subtests finish. Nodes started by
+// StartT are independent, so tests that use it can call t.Parallel.
 //
 // cfg may be nil. If cfg.Host is empty, StartT picks two free consecutive
 // local ports (RPC and P2P). If cfg.DataDir is empty, it uses a directory
@@ -78,7 +78,7 @@ func StartT(tb testing.TB, cfg *Config) *Regtest {
 			return nil
 		}
 
-		lastErr = rt.Start()
+		lastErr = rt.StartContext(tb.Context())
 		if lastErr == nil {
 			tb.Cleanup(func() {
 				if tb.Failed() {
@@ -137,12 +137,13 @@ func reservePorts() (int, error) {
 			return 0, err
 		}
 		base := l.Addr().(*net.TCPAddr).Port
-		_ = l.Close()
-
 		if base+1 > 65535 || overlapsHandedOut(base) {
+			_ = l.Close()
 			continue
 		}
-		if portFree("127.0.0.1", base) && portFree("127.0.0.1", base+1) {
+		ok := portFree("127.0.0.1", base+1)
+		_ = l.Close()
+		if ok {
 			handedOut[base] = true
 			return base, nil
 		}
