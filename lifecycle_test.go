@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -45,6 +49,7 @@ func Test_CheckDataDir(t *testing.T) {
 // Test_Stop_NeverStarted_KeepsDataDir checks Stop on an instance that never
 // started leaves an existing directory alone.
 func Test_Stop_NeverStarted_KeepsDataDir(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	keep := filepath.Join(dir, "keep")
 	if err := os.WriteFile(keep, []byte("x"), 0o600); err != nil {
@@ -65,6 +70,7 @@ func Test_Stop_NeverStarted_KeepsDataDir(t *testing.T) {
 // Test_ExtraArgs_DaemonOverridden checks -daemon in ExtraArgs can't detach
 // bitcoind from the process that Stop manages.
 func Test_ExtraArgs_DaemonOverridden(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	rt, err := New(&Config{
 		Host:      "127.0.0.1:19850",
@@ -91,6 +97,7 @@ func Test_ExtraArgs_DaemonOverridden(t *testing.T) {
 // sleep runs in the background: bitcoind waits for -shutdownnotify commands
 // themselves, but not for what they leave running.
 func Test_Stop_OutputHolderDoesNotBlock(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	rt, err := New(&Config{
 		Host:      "127.0.0.1:19860",
@@ -122,6 +129,7 @@ func Test_Stop_OutputHolderDoesNotBlock(t *testing.T) {
 // touch the data dir or launch bitcoind. The sentinel file would be deleted
 // by Start's data-dir reset if the post-lock check were missing.
 func Test_StartContext_ExpiresWhileWaitingForLock(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	dataDir := filepath.Join(t.TempDir(), "d")
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
@@ -138,8 +146,7 @@ func Test_StartContext_ExpiresWhileWaitingForLock(t *testing.T) {
 	t.Cleanup(func() { _ = rt.Stop() })
 
 	waiting := make(chan struct{})
-	testHookBeforeStartLock = func() { close(waiting) }
-	t.Cleanup(func() { testHookBeforeStartLock = nil })
+	rt.hookBeforeStartLock = func() { close(waiting) }
 
 	rt.mu.Lock()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -217,6 +224,7 @@ func Test_RPCDefaultDeny(t *testing.T) {
 // Test_Start_RPCOptionsKeepProbeWorking checks ExtraArgs that restrict RPC
 // auth or methods don't break readiness.
 func Test_Start_RPCOptionsKeepProbeWorking(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	cases := []struct {
 		name  string
@@ -233,6 +241,7 @@ func Test_Start_RPCOptionsKeepProbeWorking(t *testing.T) {
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			rt, err := New(&Config{
 				Host:      fmt.Sprintf("127.0.0.1:%d", 19942+2*i),
 				DataDir:   filepath.Join(t.TempDir(), "d"),
@@ -333,6 +342,7 @@ func Test_BitcoindArgs(t *testing.T) {
 // node launched with that probe's credential, even when another instance
 // shares the same port and Config.User/Pass.
 func Test_StartProbe_IdentifiesNode(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	rt, err := New(&Config{Host: "127.0.0.1:19900", DataDir: filepath.Join(t.TempDir(), "a")})
 	if err != nil {
@@ -371,20 +381,24 @@ func Test_StartProbe_IdentifiesNode(t *testing.T) {
 // Test_Start_LoggingAndListenOptions checks ExtraArgs that change logging or
 // turn off listening still start: readiness must not depend on either.
 func Test_Start_LoggingAndListenOptions(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
-	cases := map[string][]string{
-		"nodebuglogfile":  {"-nodebuglogfile"},
-		"external log":    {"-debuglogfile=" + filepath.Join(t.TempDir(), "node.log")},
-		"listen disabled": {"-listen=0"},
+	cases := []struct {
+		name  string
+		port  int
+		extra []string
+	}{
+		{"nodebuglogfile", 19922, []string{"-nodebuglogfile"}},
+		{"external log", 19924, []string{"-debuglogfile=" + filepath.Join(t.TempDir(), "node.log")}},
+		{"listen disabled", 19926, []string{"-listen=0"}},
 	}
-	port := 19920
-	for name, extra := range cases {
-		port += 2
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			rt, err := New(&Config{
-				Host:      fmt.Sprintf("127.0.0.1:%d", port),
+				Host:      fmt.Sprintf("127.0.0.1:%d", tc.port),
 				DataDir:   filepath.Join(t.TempDir(), "d"),
-				ExtraArgs: extra,
+				ExtraArgs: tc.extra,
 			})
 			if err != nil {
 				t.Fatalf("New: %v", err)
@@ -398,4 +412,216 @@ func Test_Start_LoggingAndListenOptions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_IsConnRefusedErr(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		err  error
+		want bool
+	}{
+		{nil, false},
+		{errors.New("dial tcp 127.0.0.1:18443: connect: connection refused"), true},
+		{errors.New("dial tcp 127.0.0.1:18443: connect: connection reset by peer"), true},
+		{errors.New("lookup nope.invalid: no such host"), true},
+		{errors.New("unexpected EOF"), true},
+		{errors.New("401 Unauthorized"), false},
+	}
+	for _, tc := range cases {
+		if got := isConnRefusedErr(tc.err); got != tc.want {
+			t.Errorf("isConnRefusedErr(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+}
+
+// Test_IsRunningContext covers IsRunningContext's error, timeout,
+// cancellation and connection-drop paths without launching bitcoind.
+func Test_IsRunningContext(t *testing.T) {
+	t.Parallel()
+
+	newTarget := func(t *testing.T, host string) *Regtest {
+		t.Helper()
+		rt, err := New(&Config{
+			BinaryPath: os.Args[0],
+			Host:       host,
+			DataDir:    filepath.Join(t.TempDir(), "d"),
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return rt
+	}
+
+	t.Run("cancelled closed port", func(t *testing.T) {
+		t.Parallel()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		host := ln.Addr().String()
+		_ = ln.Close()
+
+		rt := newTarget(t, host)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		running, err := rt.IsRunningContext(ctx)
+		if running || !errors.Is(err, context.Canceled) {
+			t.Errorf("got (%v, %v), want (false, context.Canceled)", running, err)
+		}
+	})
+
+	t.Run("cancelled in flight", func(t *testing.T) {
+		t.Parallel()
+		hit := make(chan struct{}, 1)
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case hit <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}))
+		t.Cleanup(func() {
+			close(release)
+			srv.Close()
+		})
+
+		rt := newTarget(t, srv.Listener.Addr().String())
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-hit
+			cancel()
+		}()
+		running, err := rt.IsRunningContext(ctx)
+		if running || !errors.Is(err, context.Canceled) {
+			t.Errorf("got (%v, %v), want (false, context.Canceled)", running, err)
+		}
+	})
+
+	t.Run("deadline exceeded", func(t *testing.T) {
+		t.Parallel()
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}))
+		t.Cleanup(func() {
+			close(release)
+			srv.Close()
+		})
+
+		rt := newTarget(t, srv.Listener.Addr().String())
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		running, err := rt.IsRunningContext(ctx)
+		if running || err != nil {
+			t.Errorf("got (%v, %v), want (false, nil)", running, err)
+		}
+	})
+
+	t.Run("auth error", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		}))
+		t.Cleanup(srv.Close)
+
+		rt := newTarget(t, srv.Listener.Addr().String())
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		running, err := rt.IsRunningContext(ctx)
+		if running || err == nil {
+			t.Errorf("got (%v, %v), want (false, non-nil error)", running, err)
+		}
+	})
+
+	t.Run("eof on body", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			if h, ok := w.(http.Hijacker); ok {
+				if conn, _, err := h.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		rt := newTarget(t, srv.Listener.Addr().String())
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		running, err := rt.IsRunningContext(ctx)
+		if running || err != nil {
+			t.Errorf("got (%v, %v), want (false, nil)", running, err)
+		}
+	})
+
+	t.Run("running", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"result":0,"error":null,"id":1}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		rt := newTarget(t, srv.Listener.Addr().String())
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		running, err := rt.IsRunningContext(ctx)
+		if !running || err != nil {
+			t.Errorf("got (%v, %v), want (true, nil)", running, err)
+		}
+	})
+}
+
+// Test_ShutdownProcess_KillsOnExpiredContext checks shutdownProcess kills a
+// child that ignores SIGTERM once ctx expires, and is a no-op once exited.
+func Test_ShutdownProcess_KillsOnExpiredContext(t *testing.T) {
+	t.Parallel()
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	// SIG_IGN is preserved across exec, so sleep replaces sh with no
+	// grandchild holding stdout open.
+	p, err := startProcess(sh, []string{"-c", "trap '' TERM; echo ready; exec sleep 60"})
+	if err != nil {
+		t.Fatalf("startProcess: %v", err)
+	}
+	t.Cleanup(p.kill)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for p.output.lastLines(1) != "ready" {
+		if p.exited() {
+			t.Fatalf("child exited early: %v (%s)", p.err, p.output.lastLines(10))
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("child did not become ready; output: %q", p.output.lastLines(10))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	rt := &Regtest{}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	rt.shutdownProcess(ctx, p)
+
+	if !p.exited() {
+		t.Fatal("process still running after shutdownProcess timed out")
+	}
+	if p.err == nil {
+		t.Error("expected non-nil exit error from SIGKILL")
+	}
+
+	// Calling shutdownProcess on an already-exited process is a no-op.
+	rt.shutdownProcess(context.Background(), p)
 }

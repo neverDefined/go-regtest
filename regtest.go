@@ -43,15 +43,12 @@ const (
 	readyPollInterval = 50 * time.Millisecond
 )
 
-// testHookBeforeStartLock, if set by a test, runs in StartContext after the
-// entry ctx check and before taking the lifecycle lock.
-var testHookBeforeStartLock func()
-
 // Config configures a Regtest. New fills empty Host, User, Pass and DataDir
 // fields from DefaultConfig.
 type Config struct {
 	// Host is the RPC address (default: "127.0.0.1:18443"). bitcoind listens
-	// on 127.0.0.1 only: RPC on this port and P2P on port+1.
+	// on 127.0.0.1 only: RPC on this port and P2P on port+1. New rejects
+	// hosts other than 127.0.0.1 and localhost.
 	Host string
 	User string // RPC username (default: "user")
 	Pass string // RPC password (default: "pass")
@@ -137,6 +134,10 @@ type Regtest struct {
 	variantMu     sync.Mutex
 	variantCached bool
 	variant       Variant
+
+	// hookBeforeStartLock, if set by a test, runs in StartContext after the
+	// entry ctx check and before taking the lifecycle lock.
+	hookBeforeStartLock func()
 }
 
 // New creates a Regtest. A nil config uses DefaultConfig. New validates the
@@ -232,8 +233,8 @@ func (r *Regtest) StartContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("start cancelled: %w", err)
 	}
-	if testHookBeforeStartLock != nil {
-		testHookBeforeStartLock()
+	if r.hookBeforeStartLock != nil {
+		r.hookBeforeStartLock()
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -648,18 +649,33 @@ func isConnRefusedErr(err error) bool {
 		strings.Contains(msg, "EOF")
 }
 
-// parseRPCPort returns the port in a host:port address. The port must leave
-// room for the P2P port at port+1.
+// parseRPCPort returns the port in a host:port address. The host must be
+// 127.0.0.1 or localhost, since bitcoindArgs binds RPC and P2P to 127.0.0.1
+// only. The port must leave room for the P2P port at port+1.
 func parseRPCPort(hostport string) (int, error) {
-	_, portStr, err := net.SplitHostPort(hostport)
+	host, portStr, err := net.SplitHostPort(hostport)
 	if err != nil {
 		return 0, fmt.Errorf("Config.Host %q: %w", hostport, err)
+	}
+	if host != "127.0.0.1" && !isASCIILocalhost(host) {
+		return 0, fmt.Errorf("Config.Host %q: host must be 127.0.0.1 or localhost; bitcoind binds 127.0.0.1 only", hostport)
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65534 {
 		return 0, fmt.Errorf("Config.Host %q: port must be a number from 1 to 65534", hostport)
 	}
 	return port, nil
+}
+
+// isASCIILocalhost reports whether host is "localhost" in any ASCII case.
+// strings.EqualFold alone would also accept Unicode folds such as U+017F.
+func isASCIILocalhost(host string) bool {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return false
+		}
+	}
+	return strings.EqualFold(host, "localhost")
 }
 
 // checkDataDir returns the absolute form of dir, or an error if deleting it

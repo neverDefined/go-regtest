@@ -104,7 +104,12 @@ func (r *Regtest) EnsureWalletContext(ctx context.Context, walletName string) er
 		// distinguishing signal.
 		if e := asRPCError(err); e != nil && e.Code == btcjson.ErrRPCWallet &&
 			strings.Contains(e.Message, "already exists") {
+			// A concurrent EnsureWallet may have created and loaded it
+			// between our createwallet and this loadwallet.
 			_, loadErr := r.LoadWalletContext(ctx, walletName)
+			if e := asRPCError(loadErr); e != nil && e.Code == rpcWalletAlreadyLoaded {
+				return nil
+			}
 			if loadErr != nil {
 				return fmt.Errorf("wallet exists but failed to load: %w", loadErr)
 			}

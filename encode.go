@@ -12,12 +12,42 @@ import (
 // txHex serializes tx (with witness data, if any) as the hex string bitcoind
 // RPCs take.
 func txHex(tx *wire.MsgTx) (string, error) {
+	if err := checkTx(tx, "tx"); err != nil {
+		return "", err
+	}
 	return serializeHex(tx, "tx")
 }
 
 // blockHex serializes block (with witness data, if any) as a hex string.
 func blockHex(block *wire.MsgBlock) (string, error) {
+	if block == nil {
+		return "", fmt.Errorf("block must not be nil")
+	}
+	for i, tx := range block.Transactions {
+		if err := checkTx(tx, fmt.Sprintf("block.Transactions[%d]", i)); err != nil {
+			return "", err
+		}
+	}
 	return serializeHex(block, "block")
+}
+
+// checkTx rejects a nil tx or nil input or output, which btcd's Serialize
+// would panic on.
+func checkTx(tx *wire.MsgTx, name string) error {
+	if tx == nil {
+		return fmt.Errorf("%s must not be nil", name)
+	}
+	for i, in := range tx.TxIn {
+		if in == nil {
+			return fmt.Errorf("%s.TxIn[%d] must not be nil", name, i)
+		}
+	}
+	for i, out := range tx.TxOut {
+		if out == nil {
+			return fmt.Errorf("%s.TxOut[%d] must not be nil", name, i)
+		}
+	}
+	return nil
 }
 
 // decodeTxHex parses a hex-encoded transaction. If the witness encoding fails

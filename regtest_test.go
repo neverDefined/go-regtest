@@ -59,6 +59,7 @@ func TestRegtest(t *testing.T) {
 }
 
 func TestMultipleInstances(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	// Create first instance on default port
 	// Uses RPC port 19000, P2P port 19001, and potentially other service ports
@@ -66,7 +67,7 @@ func TestMultipleInstances(t *testing.T) {
 		Host:    "127.0.0.1:19000",
 		User:    "user1",
 		Pass:    "pass1",
-		DataDir: "./bitcoind_regtest_1",
+		DataDir: filepath.Join(t.TempDir(), "node1"),
 	})
 	if err != nil {
 		t.Fatalf("failed to create first regtest instance: %v", err)
@@ -78,7 +79,7 @@ func TestMultipleInstances(t *testing.T) {
 		Host:    "127.0.0.1:19100",
 		User:    "user2",
 		Pass:    "pass2",
-		DataDir: "./bitcoind_regtest_2",
+		DataDir: filepath.Join(t.TempDir(), "node2"),
 	})
 	if err != nil {
 		t.Fatalf("failed to create second regtest instance: %v", err)
@@ -176,6 +177,7 @@ func TestMultipleInstances(t *testing.T) {
 }
 
 func TestCleanup(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	dataDir := filepath.Join(t.TempDir(), "regtest")
 	rt, err := New(&Config{Host: "127.0.0.1:19800", DataDir: dataDir})
@@ -208,6 +210,7 @@ func TestCleanup(t *testing.T) {
 // TestStart_PortInUse checks that a second instance on an occupied RPC port
 // fails fast with a clear error instead of talking to the other node.
 func TestStart_PortInUse(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	dataDir := filepath.Join(t.TempDir(), "a")
 	first, err := New(&Config{Host: "127.0.0.1:19810", DataDir: dataDir})
@@ -245,6 +248,7 @@ func TestStart_PortInUse(t *testing.T) {
 
 // TestStart_Twice checks that starting a running instance is an error.
 func TestStart_Twice(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	rt, err := New(&Config{Host: "127.0.0.1:19820", DataDir: filepath.Join(t.TempDir(), "regtest")})
 	if err != nil {
@@ -266,12 +270,13 @@ func TestStart_Twice(t *testing.T) {
 // remain valid after Cleanup() because it queries the RPC port directly rather
 // than depending on the embedded manager script.
 func TestIsRunning_AfterCleanup(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	rt, err := New(&Config{
 		Host:    "127.0.0.1:19200",
 		User:    "user",
 		Pass:    "pass",
-		DataDir: "./bitcoind_regtest_isrunning",
+		DataDir: filepath.Join(t.TempDir(), "regtest"),
 	})
 	if err != nil {
 		t.Fatalf("failed to create regtest: %v", err)
@@ -309,12 +314,13 @@ func TestIsRunning_AfterCleanup(t *testing.T) {
 // TestStartContext_PreCancelled verifies that StartContext surfaces a
 // pre-cancelled context's error rather than spawning bitcoind.
 func TestStartContext_PreCancelled(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	rt, err := New(&Config{
 		Host:    "127.0.0.1:19400",
 		User:    "user",
 		Pass:    "pass",
-		DataDir: "./bitcoind_regtest_startcancel",
+		DataDir: filepath.Join(t.TempDir(), "regtest"),
 	})
 	if err != nil {
 		t.Fatalf("failed to create regtest: %v", err)
@@ -334,12 +340,13 @@ func TestStartContext_PreCancelled(t *testing.T) {
 // TestRestartCycle exercises Start → Stop → Start. After the second Start
 // the live client should once again work.
 func TestRestartCycle(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	rt, err := New(&Config{
 		Host:    "127.0.0.1:19500",
 		User:    "user",
 		Pass:    "pass",
-		DataDir: "./bitcoind_regtest_restart",
+		DataDir: filepath.Join(t.TempDir(), "regtest"),
 	})
 	if err != nil {
 		t.Fatalf("failed to create regtest: %v", err)
@@ -371,12 +378,13 @@ func TestRestartCycle(t *testing.T) {
 // TestContext_Cancellation verifies that *Context variants surface context
 // errors when the supplied context is already cancelled.
 func TestContext_Cancellation(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	rt, err := New(&Config{
 		Host:    "127.0.0.1:19300",
 		User:    "user",
 		Pass:    "pass",
-		DataDir: "./bitcoind_regtest_ctxcancel",
+		DataDir: filepath.Join(t.TempDir(), "regtest"),
 	})
 	if err != nil {
 		t.Fatalf("failed to create regtest: %v", err)
@@ -413,6 +421,7 @@ func TestContext_Cancellation(t *testing.T) {
 // relaxed OP_RETURN size limits), a tx with an OP_RETURN output should be
 // rejected by default but accepted when AcceptNonstdTxn is on.
 func TestAcceptNonstdTxn(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	tryBroadcast := func(t *testing.T, port int, accept bool) error {
 		t.Helper()
@@ -494,25 +503,32 @@ func TestAcceptNonstdTxn(t *testing.T) {
 	}
 
 	// Spacing of 10 between RPC ports avoids collision with the P2P port
-	// (RPC+1) of the prior instance, which is still alive via t.Cleanup.
-	if err := tryBroadcast(t, 19700, true); err != nil {
-		t.Errorf("AcceptNonstdTxn=true should accept large OP_RETURN, got: %v", err)
-	}
-	if err := tryBroadcast(t, 19710, false); err == nil {
-		t.Error("AcceptNonstdTxn=false should reject large OP_RETURN, got nil error")
-	}
+	// (RPC+1) of the sibling instance.
+	t.Run("accept", func(t *testing.T) {
+		t.Parallel()
+		if err := tryBroadcast(t, 19700, true); err != nil {
+			t.Errorf("AcceptNonstdTxn=true should accept large OP_RETURN, got: %v", err)
+		}
+	})
+	t.Run("reject", func(t *testing.T) {
+		t.Parallel()
+		if err := tryBroadcast(t, 19710, false); err == nil {
+			t.Error("AcceptNonstdTxn=false should reject large OP_RETURN, got nil error")
+		}
+	})
 }
 
 // TestExtraArgs_Forwarded verifies that Config.ExtraArgs are passed through
 // to bitcoind. Sets -debug=mempool and asserts the mempool category is
 // enabled via the `logging` RPC.
 func TestExtraArgs_Forwarded(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	rt, err := New(&Config{
 		Host:      "127.0.0.1:19600",
 		User:      "user",
 		Pass:      "pass",
-		DataDir:   "./bitcoind_regtest_extraargs",
+		DataDir:   filepath.Join(t.TempDir(), "regtest"),
 		ExtraArgs: []string{"-debug=mempool"},
 	})
 	if err != nil {
@@ -544,12 +560,13 @@ func TestExtraArgs_Forwarded(t *testing.T) {
 // via Config.ExtraArgs surfaces as a Start error rather than silently
 // succeeding. Pins the contract that ExtraArgs are actually forwarded.
 func TestExtraArgs_UnknownFlag(t *testing.T) {
+	t.Parallel()
 	requireBitcoind(t)
 	rt, err := New(&Config{
-		Host:      "127.0.0.1:19601",
+		Host:      "127.0.0.1:19610",
 		User:      "user",
 		Pass:      "pass",
-		DataDir:   "./bitcoind_regtest_extraargs_bad",
+		DataDir:   filepath.Join(t.TempDir(), "regtest"),
 		ExtraArgs: []string{"-this-flag-does-not-exist=1"},
 	})
 	if err != nil {
@@ -575,13 +592,14 @@ func TestExtraArgs_UnknownFlag(t *testing.T) {
 // stops cleanly under it. Pins the contract that resolveBinary is actually
 // honoured by the script invocation.
 func TestConfig_BinaryPath_Resolved(t *testing.T) {
+	t.Parallel()
 	bitcoindPath, err := exec.LookPath("bitcoind")
 	if err != nil {
 		t.Skipf("bitcoind not in PATH: %v", err)
 	}
 
 	rt, err := New(&Config{
-		Host:       "127.0.0.1:19710",
+		Host:       "127.0.0.1:19720",
 		User:       "user",
 		Pass:       "pass",
 		DataDir:    filepath.Join(t.TempDir(), "regtest"),
