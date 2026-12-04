@@ -78,7 +78,7 @@ func StartT(tb testing.TB, cfg *Config) *Regtest {
 			return nil
 		}
 
-		lastErr = rt.Start()
+		lastErr = rt.StartContext(tb.Context())
 		if lastErr == nil {
 			tb.Cleanup(func() {
 				if tb.Failed() {
@@ -137,12 +137,13 @@ func reservePorts() (int, error) {
 			return 0, err
 		}
 		base := l.Addr().(*net.TCPAddr).Port
-		_ = l.Close()
-
 		if base+1 > 65535 || overlapsHandedOut(base) {
+			_ = l.Close()
 			continue
 		}
-		if portFree("127.0.0.1", base) && portFree("127.0.0.1", base+1) {
+		ok := portFree("127.0.0.1", base+1)
+		_ = l.Close()
+		if ok {
 			handedOut[base] = true
 			return base, nil
 		}
