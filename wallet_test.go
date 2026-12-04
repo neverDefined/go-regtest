@@ -184,40 +184,39 @@ func TestWallet_AcrossRestart(t *testing.T) {
 	}
 }
 
-// TestWallet_ConcurrentFirstUse checks concurrent first calls share one
-// cached client per wallet.
+// TestWallet_ConcurrentFirstUse checks concurrent first calls to a wallet
+// succeed and share the node's one transport, with no per-wallet client.
 func TestWallet_ConcurrentFirstUse(t *testing.T) {
 	t.Parallel()
 	rt := StartT(t, nil)
+	if err := rt.EnsureWallet("w"); err != nil {
+		t.Fatal(err)
+	}
+	rt.clientMu.RLock()
+	before := rt.httpClient
+	rt.clientMu.RUnlock()
+
 	const n = 8
-	clients := make(chan any, n)
 	errs := make(chan error, n)
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c, err := rt.walletClient("w")
-			if err != nil {
+			if _, err := rt.Wallet("w").Info(); err != nil {
 				errs <- err
-				return
 			}
-			clients <- c
 		}()
 	}
 	wg.Wait()
-	close(clients)
 	close(errs)
 	for err := range errs {
-		t.Fatalf("walletClient: %v", err)
+		t.Errorf("Info: %v", err)
 	}
-	var first any
-	for c := range clients {
-		if first == nil {
-			first = c
-		} else if c != first {
-			t.Fatal("concurrent first use created more than one client for the same wallet")
-		}
+	rt.clientMu.RLock()
+	defer rt.clientMu.RUnlock()
+	if rt.httpClient != before {
+		t.Error("wallet calls replaced the shared transport")
 	}
 }
 

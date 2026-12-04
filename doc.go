@@ -70,7 +70,7 @@ errors.Is. Other errors wrap bitcoind's *btcjson.RPCError where there is one.
 # Concurrency
 
 A Regtest is safe for concurrent use. Every RPC method has a Context variant.
-Because btcd's client can't cancel a request in flight, cancelling the context
-returns early but lets the request finish in the background.
+Cancelling the context aborts the request in flight and returns an error
+that matches ctx.Err() with errors.Is.
 */
 package regtest

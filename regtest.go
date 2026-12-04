@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -117,9 +118,9 @@ type Regtest struct {
 	proc        *process   // the running bitcoind; nil when stopped
 	ownsDataDir bool       // Start created dataDir and Stop has not removed it yet
 
-	client        *rpcclient.Client
-	walletClients map[string]*rpcclient.Client // per-wallet clients, see walletClient
-	clientMu      sync.RWMutex                 // guards client and walletClients
+	client     *rpcclient.Client // returned by Client; the wrappers use httpClient
+	httpClient *http.Client      // shared JSON-RPC transport, wallet endpoints included
+	clientMu   sync.RWMutex      // guards client and httpClient
 
 	// faucetSem is a one-slot semaphore, created once via faucetOnce, that
 	// serializes FundAddress and guards faucet. It is a channel rather than a
@@ -354,15 +355,12 @@ func (r *Regtest) waitReady(ctx context.Context, p *process, probe startProbe) e
 		ctx, cancel = context.WithTimeout(ctx, startTimeout)
 		defer cancel()
 	}
-	client, err := r.probeClient(probe)
-	if err != nil {
-		return err
-	}
-	defer client.Shutdown()
+	hc := newHTTPClient()
+	defer hc.CloseIdleConnections()
 	ticker := time.NewTicker(readyPollInterval)
 	defer ticker.Stop()
 	for {
-		if r.rpcReady(ctx, client) {
+		if r.rpcReady(ctx, hc, probe) {
 			return nil
 		}
 		select {
@@ -378,16 +376,11 @@ func (r *Regtest) waitReady(ctx context.Context, p *process, probe startProbe) e
 	}
 }
 
-// rpcReady reports whether our bitcoind answers getblockcount through
-// client, which uses the probe credential. bitcoind accepts RPC connections
-// during warm-up but answers with an error until it is ready.
-func (r *Regtest) rpcReady(ctx context.Context, client *rpcclient.Client) bool {
-	// Check the port first: btcd's client retries refused connections with
-	// a multi-second backoff, which would make each poll slow.
-	if !r.rpcPortOpen(ctx) {
-		return false
-	}
-	_, err := runWithContext(ctx, client.GetBlockCount)
+// rpcReady reports whether our bitcoind answers getblockcount with the
+// probe credential. bitcoind accepts RPC connections during warm-up but
+// answers with an error until it is ready.
+func (r *Regtest) rpcReady(ctx context.Context, hc *http.Client, probe startProbe) bool {
+	_, err := r.endpointWith(hc, "/", probe.user, probe.pass).call(ctx, "getblockcount")
 	return err == nil
 }
 
@@ -416,17 +409,6 @@ func (s startProbe) rpcauthArg() string {
 	mac := hmac.New(sha256.New, []byte(s.salt))
 	mac.Write([]byte(s.pass))
 	return "-rpcauth=" + s.user + ":" + s.salt + "$" + hex.EncodeToString(mac.Sum(nil))
-}
-
-// probeClient returns an RPC client that authenticates with probe.
-func (r *Regtest) probeClient(probe startProbe) (*rpcclient.Client, error) {
-	cfg := r.RPCConfig()
-	cfg.User, cfg.Pass = probe.user, probe.pass
-	client, err := rpcclient.New(cfg, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create probe RPC client: %w", err)
-	}
-	return client, nil
 }
 
 // listenDisabled reports whether args turn off P2P listening, as bitcoind
@@ -596,21 +578,16 @@ func (r *Regtest) IsRunningContext(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	// Use the live client if Start() has been called; otherwise build an
-	// ephemeral one so callers can probe the node before / after lifecycle calls.
-	client, err := r.lockedClient()
+	// Use the live transport after Start; otherwise a temporary one, so
+	// callers can probe a node this instance didn't start.
+	e, err := r.endpoint("/")
 	if err != nil {
-		ephemeral, newErr := rpcclient.New(r.RPCConfig(), nil)
-		if newErr != nil {
-			return false, fmt.Errorf("failed to create RPC client for status check: %w", newErr)
-		}
-		defer ephemeral.Shutdown()
-		client = ephemeral
+		hc := newHTTPClient()
+		defer hc.CloseIdleConnections()
+		e = r.endpointWith(hc, "/", r.config.User, r.config.Pass)
 	}
 
-	_, err = runWithContext(ctx, func() (int64, error) {
-		return client.GetBlockCount()
-	})
+	_, err = e.call(ctx, "getblockcount")
 	if err == nil {
 		return true, nil
 	}
@@ -720,12 +697,14 @@ func resolveBitcoind(path string) (string, error) {
 	return "", fmt.Errorf("%w on PATH (tried bitcoind-inquisition, bitcoind): install Bitcoin Core or set Config.BinaryPath", ErrBinaryNotFound)
 }
 
-// connectClient creates and stores the RPC client connection.
+// connectClient creates the HTTP transport and the btcd client Client
+// returns. rpcclient.New in HTTP POST mode doesn't connect, so this can't
+// block.
 func (r *Regtest) connectClient() error {
 	r.clientMu.Lock()
 	defer r.clientMu.Unlock()
 
-	if r.client != nil {
+	if r.httpClient != nil {
 		return nil // Already connected
 	}
 
@@ -735,6 +714,7 @@ func (r *Regtest) connectClient() error {
 	}
 
 	r.client = client
+	r.httpClient = newHTTPClient()
 	return nil
 }
 
@@ -746,8 +726,8 @@ func (r *Regtest) disconnectClient() {
 		r.client.Shutdown()
 		r.client = nil
 	}
-	for _, c := range r.walletClients {
-		c.Shutdown()
+	if r.httpClient != nil {
+		r.httpClient.CloseIdleConnections()
+		r.httpClient = nil
 	}
-	r.walletClients = nil
 }

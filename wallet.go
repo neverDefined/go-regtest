@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -147,11 +148,11 @@ func (r *Regtest) Wallet(name string) *Wallet {
 func (w *Wallet) Name() string { return w.name }
 
 func (w *Wallet) rawRPC(ctx context.Context, method string, args ...any) (json.RawMessage, error) {
-	client, err := w.rt.walletClient(w.name)
+	e, err := w.rt.endpoint("/wallet/" + url.PathEscape(w.name))
 	if err != nil {
 		return nil, err
 	}
-	raw, err := rawRequest(ctx, client, method, args...)
+	raw, err := e.call(ctx, method, args...)
 	if err != nil {
 		return nil, fmt.Errorf("wallet %q: %w", w.name, err)
 	}
