@@ -12,11 +12,17 @@ import (
 // txHex serializes tx (with witness data, if any) as the hex string bitcoind
 // RPCs take.
 func txHex(tx *wire.MsgTx) (string, error) {
+	if tx == nil {
+		return "", fmt.Errorf("tx must not be nil")
+	}
 	return serializeHex(tx, "tx")
 }
 
 // blockHex serializes block (with witness data, if any) as a hex string.
 func blockHex(block *wire.MsgBlock) (string, error) {
+	if block == nil {
+		return "", fmt.Errorf("block must not be nil")
+	}
 	return serializeHex(block, "block")
 }
 

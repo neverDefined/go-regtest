@@ -100,7 +100,12 @@ func (r *Regtest) WarpTimeContext(ctx context.Context, duration time.Duration, m
 	if err != nil {
 		return 0, fmt.Errorf("WarpTime: read tip: %w", err)
 	}
-	target := info.MedianTime + int64(duration.Seconds())
+	// Round up to whole seconds so the MTP moves by at least duration.
+	secs := int64(duration / time.Second)
+	if duration%time.Second != 0 {
+		secs++
+	}
+	target := info.MedianTime + secs
 	if target > maxBlockTime {
 		return 0, fmt.Errorf("WarpTime: target %d exceeds uint32 block-timestamp cap %d (~year 2106); pick a smaller duration",
 			target, maxBlockTime)

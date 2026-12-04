@@ -49,7 +49,8 @@ var testHookBeforeStartLock func()
 // fields from DefaultConfig.
 type Config struct {
 	// Host is the RPC address (default: "127.0.0.1:18443"). bitcoind listens
-	// on 127.0.0.1 only: RPC on this port and P2P on port+1.
+	// on 127.0.0.1 only: RPC on this port and P2P on port+1. New rejects
+	// hosts other than 127.0.0.1 and localhost.
 	Host string
 	User string // RPC username (default: "user")
 	Pass string // RPC password (default: "pass")
@@ -642,12 +643,16 @@ func isConnRefusedErr(err error) bool {
 		strings.Contains(msg, "EOF")
 }
 
-// parseRPCPort returns the port in a host:port address. The port must leave
-// room for the P2P port at port+1.
+// parseRPCPort returns the port in a host:port address. The host must be
+// 127.0.0.1 or localhost, since bitcoindArgs binds RPC and P2P to 127.0.0.1
+// only. The port must leave room for the P2P port at port+1.
 func parseRPCPort(hostport string) (int, error) {
-	_, portStr, err := net.SplitHostPort(hostport)
+	host, portStr, err := net.SplitHostPort(hostport)
 	if err != nil {
 		return 0, fmt.Errorf("Config.Host %q: %w", hostport, err)
+	}
+	if host != "127.0.0.1" && !strings.EqualFold(host, "localhost") {
+		return 0, fmt.Errorf("Config.Host %q: host must be 127.0.0.1 or localhost; bitcoind binds 127.0.0.1 only", hostport)
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65534 {

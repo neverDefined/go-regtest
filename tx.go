@@ -160,6 +160,9 @@ func (r *Regtest) BroadcastTransaction(tx *wire.MsgTx) (*chainhash.Hash, error) 
 
 // BroadcastTransactionContext is like BroadcastTransaction but takes a context.
 func (r *Regtest) BroadcastTransactionContext(ctx context.Context, tx *wire.MsgTx) (*chainhash.Hash, error) {
+	if tx == nil {
+		return nil, fmt.Errorf("tx must not be nil")
+	}
 	h, err := txHex(tx)
 	if err != nil {
 		return nil, err
@@ -185,6 +188,9 @@ func (r *Regtest) CreateRawTransactionContext(ctx context.Context, inputs []btcj
 	}
 	outputs := make(map[string]float64, len(amounts))
 	for addr, amt := range amounts {
+		if addr == nil {
+			return nil, fmt.Errorf("address must not be nil")
+		}
 		outputs[addr.String()] = amt.ToBTC()
 	}
 	args := []any{inputs, outputs}
@@ -332,6 +338,9 @@ func (r *Regtest) TestMempoolAcceptContext(ctx context.Context, txs ...*wire.Msg
 	}
 	hexes := make([]string, len(txs))
 	for i, tx := range txs {
+		if tx == nil {
+			return nil, fmt.Errorf("txs[%d] must not be nil", i)
+		}
 		h, err := txHex(tx)
 		if err != nil {
 			return nil, fmt.Errorf("testmempoolaccept: %w", err)
