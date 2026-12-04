@@ -152,7 +152,7 @@ func (w *Wallet) rawRPC(ctx context.Context, method string, args ...any) (json.R
 	if err != nil {
 		return nil, err
 	}
-	raw, err := e.call(ctx, method, args...)
+	raw, err := e.rawRPC(ctx, method, args...)
 	if err != nil {
 		return nil, fmt.Errorf("wallet %q: %w", w.name, err)
 	}

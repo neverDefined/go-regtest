@@ -316,10 +316,12 @@ func TestRPC_HTTPErrors(t *testing.T) {
 		{"403 text body", 403, `forbidden`, 0, "HTTP 403 Forbidden: forbidden"},
 		{"500 without RPC error", 500, `oops`, 0, "HTTP 500"},
 		{"200 bad JSON", 200, `{`, 0, "decode response"},
+		{"302 not followed", 302, ``, 0, "HTTP 302 Found"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			rt := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Location", "/elsewhere")
 				w.WriteHeader(c.status)
 				_, _ = io.WriteString(w, c.body)
 			})
@@ -335,6 +337,171 @@ func TestRPC_HTTPErrors(t *testing.T) {
 				t.Errorf("want *btcjson.RPCError code %d, got %v", c.wantCode, err)
 			}
 		})
+	}
+}
+
+// TestRPC_EndpointAfterDisconnect checks an endpoint taken before Stop
+// can't reach the server afterwards, even once a new connection exists, and
+// that Stop aborts a request in flight with ErrNotConnected.
+func TestRPC_EndpointAfterDisconnect(t *testing.T) {
+	var hits atomic.Int32
+	block := make(chan struct{})
+	entered, aborted := make(chan struct{}, 1), make(chan struct{}, 1)
+	rt := fakeServer(t, func(w http.ResponseWriter, req *http.Request) {
+		hits.Add(1)
+		_, _ = io.Copy(io.Discard, req.Body)
+		select {
+		case <-block:
+			entered <- struct{}{}
+			select {
+			case <-req.Context().Done():
+				aborted <- struct{}{}
+			case <-time.After(10 * time.Second):
+			}
+		default:
+			_, _ = io.WriteString(w, `{"result":1,"error":null,"id":1}`)
+		}
+	})
+
+	old, err := rt.endpoint("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.disconnectClient()
+	if err := rt.connectClient(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.rawRPC(context.Background(), "getblockcount"); !errors.Is(err, ErrNotConnected) {
+		t.Errorf("stale endpoint: expected ErrNotConnected, got %v", err)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Errorf("stale endpoint sent %d requests", n)
+	}
+	if _, err := rt.GetBlockCount(); err != nil {
+		t.Errorf("new connection: %v", err)
+	}
+
+	close(block)
+	errc := make(chan error, 1)
+	go func() {
+		_, err := rt.GetBlockCount()
+		errc <- err
+	}()
+	<-entered
+	rt.disconnectClient()
+	select {
+	case err := <-errc:
+		if !errors.Is(err, ErrNotConnected) {
+			t.Errorf("in flight: expected ErrNotConnected, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("disconnect didn't abort the request in flight")
+	}
+	select {
+	case <-aborted:
+	case <-time.After(5 * time.Second):
+		t.Error("server request was not cancelled")
+	}
+}
+
+// TestRPC_DefaultTimeout checks a call without a deadline gives up on a
+// stalled response after defaultRPCTimeout. It changes a package variable,
+// so it must not run in parallel.
+func TestRPC_DefaultTimeout(t *testing.T) {
+	saved := defaultRPCTimeout
+	defaultRPCTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { defaultRPCTimeout = saved })
+
+	rt := fakeServer(t, func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		w.Header().Set("Content-Length", "100")
+		_, _ = io.WriteString(w, `{"result":`)
+		w.(http.Flusher).Flush()
+		select {
+		case <-req.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	})
+	start := time.Now()
+	if _, err := rt.GetBlockCount(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("GetBlockCount returned after %v", d)
+	}
+}
+
+// TestRPC_MalformedBlockCount checks readiness and IsRunning need an
+// integer getblockcount result, not just any successful response.
+func TestRPC_MalformedBlockCount(t *testing.T) {
+	probe, err := newStartProbe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, result := range []string{`7`, `{}`, `"ready"`, `null`, `1.5`} {
+		t.Run(result, func(t *testing.T) {
+			rt := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprintf(w, `{"result":%s,"error":null,"id":1}`, result)
+			})
+			want := result == `7`
+			hc := newHTTPClient()
+			defer hc.CloseIdleConnections()
+			if got := rt.rpcReady(context.Background(), hc, probe); got != want {
+				t.Errorf("rpcReady = %v, want %v", got, want)
+			}
+			running, err := rt.IsRunning()
+			if running != want || (err == nil) != want {
+				t.Errorf("IsRunning = %v, %v; want running %v", running, err, want)
+			}
+		})
+	}
+}
+
+// hijack writes raw to the client connection and closes it.
+func hijack(w http.ResponseWriter, raw string) {
+	conn, buf, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		return
+	}
+	_, _ = buf.WriteString(raw)
+	_ = buf.Flush()
+	_ = conn.Close()
+}
+
+// TestRPC_TruncatedErrorBody checks a non-2xx response whose body is cut
+// short still reports the HTTP status, and IsRunning returns it as an error
+// rather than "not running".
+func TestRPC_TruncatedErrorBody(t *testing.T) {
+	rt := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		hijack(w, "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\npartial")
+	})
+	_, err := rt.GetBlockCount()
+	var statusErr *httpStatusError
+	if !errors.As(err, &statusErr) || !strings.Contains(err.Error(), "HTTP 403 Forbidden (read body:") {
+		t.Errorf("GetBlockCount: expected HTTP 403 error, got %v", err)
+	}
+	running, err := rt.IsRunning()
+	if running || err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Errorf("IsRunning = %v, %v; want false and an HTTP 403 error", running, err)
+	}
+}
+
+// TestIsRunning_RetriesDroppedConnection checks IsRunning retries once when
+// the connection drops before a response.
+func TestIsRunning_RetriesDroppedConnection(t *testing.T) {
+	var hits atomic.Int32
+	rt := fakeServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) == 1 {
+			hijack(w, "")
+			return
+		}
+		_, _ = io.WriteString(w, `{"result":1,"error":null,"id":1}`)
+	})
+	if running, err := rt.IsRunning(); !running || err != nil {
+		t.Errorf("IsRunning = %v, %v; want true, nil", running, err)
+	}
+	if n := hits.Load(); n != 2 {
+		t.Errorf("server saw %d requests, want 2", n)
 	}
 }
 

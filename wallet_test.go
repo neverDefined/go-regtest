@@ -2,8 +2,10 @@ package regtest
 
 import (
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -184,17 +186,36 @@ func TestWallet_AcrossRestart(t *testing.T) {
 	}
 }
 
+// countingTransport counts the requests it passes to base.
+type countingTransport struct {
+	base http.RoundTripper
+	n    *atomic.Int32
+}
+
+func (c countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.n.Add(1)
+	return c.base.RoundTrip(req)
+}
+
+func (c countingTransport) CloseIdleConnections() {
+	if ci, ok := c.base.(interface{ CloseIdleConnections() }); ok {
+		ci.CloseIdleConnections()
+	}
+}
+
 // TestWallet_ConcurrentFirstUse checks concurrent first calls to a wallet
-// succeed and share the node's one transport, with no per-wallet client.
+// succeed and all go through the node's one shared transport.
 func TestWallet_ConcurrentFirstUse(t *testing.T) {
 	t.Parallel()
 	rt := StartT(t, nil)
 	if err := rt.EnsureWallet("w"); err != nil {
 		t.Fatal(err)
 	}
-	rt.clientMu.RLock()
-	before := rt.httpClient
-	rt.clientMu.RUnlock()
+	var sent atomic.Int32
+	rt.clientMu.Lock()
+	shared := rt.httpClient
+	shared.Transport = countingTransport{base: shared.Transport, n: &sent}
+	rt.clientMu.Unlock()
 
 	const n = 8
 	errs := make(chan error, n)
@@ -213,9 +234,12 @@ func TestWallet_ConcurrentFirstUse(t *testing.T) {
 	for err := range errs {
 		t.Errorf("Info: %v", err)
 	}
+	if got := sent.Load(); got != n {
+		t.Errorf("shared transport sent %d requests, want %d", got, n)
+	}
 	rt.clientMu.RLock()
 	defer rt.clientMu.RUnlock()
-	if rt.httpClient != before {
+	if rt.httpClient != shared {
 		t.Error("wallet calls replaced the shared transport")
 	}
 }

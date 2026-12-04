@@ -120,7 +120,9 @@ type Regtest struct {
 
 	client     *rpcclient.Client // returned by Client; the wrappers use httpClient
 	httpClient *http.Client      // shared JSON-RPC transport, wallet endpoints included
-	clientMu   sync.RWMutex      // guards client and httpClient
+	connCtx    context.Context   // the connection's lifetime, see rpcEndpoint
+	connCancel context.CancelFunc
+	clientMu   sync.RWMutex // guards client, httpClient, connCtx and connCancel
 
 	// faucetSem is a one-slot semaphore, created once via faucetOnce, that
 	// serializes FundAddress and guards faucet. It is a channel rather than a
@@ -380,8 +382,18 @@ func (r *Regtest) waitReady(ctx context.Context, p *process, probe startProbe) e
 // probe credential. bitcoind accepts RPC connections during warm-up but
 // answers with an error until it is ready.
 func (r *Regtest) rpcReady(ctx context.Context, hc *http.Client, probe startProbe) bool {
-	_, err := r.endpointWith(hc, "/", probe.user, probe.pass).call(ctx, "getblockcount")
-	return err == nil
+	return checkBlockCount(ctx, r.endpointWith(hc, "/", probe.user, probe.pass)) == nil
+}
+
+// checkBlockCount returns nil if c answers getblockcount with a block
+// height, so a server that answers with something else doesn't pass for a
+// node.
+func checkBlockCount(ctx context.Context, c caller) error {
+	n, err := call[*int64](ctx, c, "getblockcount")
+	if err == nil && n == nil {
+		err = errors.New("getblockcount returned null")
+	}
+	return err
 }
 
 // startProbe is a one-time RPC credential that Start adds with -rpcauth and
@@ -587,16 +599,26 @@ func (r *Regtest) IsRunningContext(ctx context.Context) (bool, error) {
 		e = r.endpointWith(hc, "/", r.config.User, r.config.Pass)
 	}
 
-	_, err = e.call(ctx, "getblockcount")
+	err = checkBlockCount(ctx, e)
+	if err != nil && isConnRefusedErr(err) && ctx.Err() == nil {
+		// Retry once: a connection can drop before the response, for example
+		// when a pooled keep-alive connection was closed by the server.
+		t := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+			err = checkBlockCount(ctx, e)
+		}
+		t.Stop()
+	}
 	if err == nil {
 		return true, nil
 	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return false, ctx.Err()
+	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		// Treat "no response in time" as not running, but surface an
-		// explicit cancellation to the caller.
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return false, ctx.Err()
-		}
+		// No response in time: not running.
 		return false, nil
 	}
 	if isConnRefusedErr(err) {
@@ -609,7 +631,8 @@ func (r *Regtest) IsRunningContext(ctx context.Context) (bool, error) {
 // similar "nobody is listening" condition, which IsRunning treats as not
 // running.
 func isConnRefusedErr(err error) bool {
-	if err == nil {
+	var statusErr *httpStatusError
+	if err == nil || errors.As(err, &statusErr) {
 		return false
 	}
 	msg := err.Error()
@@ -715,6 +738,7 @@ func (r *Regtest) connectClient() error {
 
 	r.client = client
 	r.httpClient = newHTTPClient()
+	r.connCtx, r.connCancel = context.WithCancel(context.Background())
 	return nil
 }
 
@@ -725,6 +749,10 @@ func (r *Regtest) disconnectClient() {
 	if r.client != nil {
 		r.client.Shutdown()
 		r.client = nil
+	}
+	if r.connCancel != nil {
+		r.connCancel()
+		r.connCtx, r.connCancel = nil, nil
 	}
 	if r.httpClient != nil {
 		r.httpClient.CloseIdleConnections()
